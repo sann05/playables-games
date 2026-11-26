@@ -1,0 +1,1790 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Laundry Lines</title>
+<link rel="icon" href="data:,">
+<!-- Playables SDK must load before any game code (cert: integration 1.1) -->
+<script src="https://www.youtube.com/game_api/v1"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #7CC4F8; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+  canvas { display: block; position: fixed; left: 0; top: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+/* Laundry Lines — sort runs of laundry on clotheslines into baskets (rules: concept.md → "The rules").
+   Rules that keep the studio tools working (see studio/PROCESS.md):
+   1. No randomness after a level starts; grand() (seed in S.rs) is the only gameplay RNG. Math.random() (rand) is visual only.
+   2. update(dt) is pure simulation; render() only draws. While S.sim is true, no effects, animation or audio run.
+   3. Level data is plain JSON in LEVEL_DATA; every rule decision goes through the pure RULES core below.
+   4. tools/playtest-api.js defines PLAYTEST (rules / describe / play) for blind playtests;
+      tools/bench.js defines BENCH.run() for the machine benchmark. Neither ships. */
+
+// ---------- Painted art (no code-art fallback, owner rule 2026-11-25) ----------
+// art/art-data.js (written by tools/pack-art.mjs from design/art/production/manifest.json) lists the pages in art/atlases/.
+// Until every page is loaded AND decoded, the canvas shows only the loading screen (drawLoading: one flat sky colour and a
+// centred progress bar). While paused (onPause) no new file request starts. A file that fails is retried with backoff (0.5, 1, 2, 4 s, then every 5 s), forever, and the loading
+// screen stays up; the game never draws code art in its place. A frame id missing from the pack draws nothing and logs one
+// console.error, so a hole shows up in QA. Headless Node tools (PLAYTEST, BENCH, studio/tools/headless.mjs) have no images:
+// there load() resolves at once, nothing waits for art and every draw is a no-op. tools/verify-art.mjs runs this block in a VM.
+/*ART-BEGIN*/
+const HEADLESS = typeof HTMLImageElement === 'undefined';
+const LL_ART = (() => {
+  const images = {}, cache = new Map(), missing = new Set();
+  const api = { ready: false, data: null, images, errors: [], loaded: 0, total: 1, waiting: 0, paused: false };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  // onPause (cert): no new request starts while paused; queued files and retry timers wait for onResume (whenRunning)
+  const wake = [];
+  api.setPaused = (p) => { api.paused = !!p; if (!api.paused) wake.splice(0).forEach((f) => f()); };
+  api.whenRunning = () => (api.paused ? new Promise((r) => wake.push(r)) : Promise.resolve());
+  const retry = async (what, make) => {          // 0.5 s, 1 s, 2 s, 4 s, then every 5 s; a retry URL (?r=n) skips a cached failure
+    for (let n = 0; ; n++) {
+      while (api.paused) await api.whenRunning();
+      try { return await make(n ? '?r=' + n : ''); } catch (e) { api.errors.push(what); api.waiting++; await wait(Math.min(5000, 500 * 2 ** n)); api.waiting--; }
+    }
+  };
+  const script = (src) => new Promise((ok, no) => {
+    const s = document.createElement('script'); s.src = src;
+    s.onload = () => (window.LL_ART_DATA ? ok() : no(new Error(src))); s.onerror = () => { s.remove(); no(new Error(src)); };
+    document.head.appendChild(s);
+  });
+  const image = (src) => new Promise((ok, no) => {
+    const im = new Image(); im.onerror = () => no(new Error(src));
+    im.onload = () => (im.decode ? im.decode() : Promise.resolve()).then(() => ok(im), no);
+    im.src = src;
+  });
+  let promise = null;
+  api.load = () => promise || (promise = (async () => {
+    if (HEADLESS) return;
+    await retry('art-data.js', (q) => (window.LL_ART_DATA ? Promise.resolve() : script('art/art-data.js' + q)));
+    api.data = window.LL_ART_DATA;
+    const pages = Object.entries(api.data.pages), queue = pages.slice(); api.total = 1 + pages.length; api.loaded = 1;
+    const worker = async () => { while (queue.length) { const [id, p] = queue.shift(); images[id] = await retry(p.file, (q) => image('art/' + p.file + q)); api.loaded++; } };
+    await Promise.all(Array.from({ length: 4 }, worker));     // 4 requests at a time (a small server resets a 48-request burst)
+    api.ready = true;
+  })());
+  // every frame of this pack fills its whole page (manifest rect = [0, 0, page w, page h])
+  const img = (id) => {
+    const f = api.data && api.data.frames[id], im = f && images[f.page];
+    if (im) return im;
+    if (api.ready && !missing.has(id)) { missing.add(id); console.error('Laundry Lines: no painted frame ' + id); }
+    return null;
+  };
+  // painted sprites are downscaled once per size (cached per layout), then blitted
+  function sprite(g, id, x, y, w, h, options = {}) {
+    const im = img(id); if (!im) return false;
+    if (!/^(garment_|folded_)/.test(id) && options.fit !== 'stretch') {
+      const scale = Math.min(Math.abs(w) / im.width, Math.abs(h) / im.height), nw = im.width * scale, nh = im.height * scale;
+      const bottom = /^(stool|basket|tilly_legs|tilly_torso)/.test(id), top = /^peg_/.test(id);
+      x += (w - nw) / 2; y += bottom ? h - nh : top ? 0 : (h - nh) / 2; w = nw; h = nh;
+    }
+    const tr = g.getTransform(), scale = Math.max(Math.hypot(tr.a, tr.b), Math.hypot(tr.c, tr.d));
+    const pw = Math.max(1, Math.round(Math.abs(w) * scale)), ph = Math.max(1, Math.round(Math.abs(h) * scale)), key = id + ':' + pw + ':' + ph;
+    let source = cache.get(key);
+    if (!source) { source = document.createElement('canvas'); source.width = Math.min(im.width, pw); source.height = Math.min(im.height, ph); const c = source.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(im, 0, 0, source.width, source.height); if (cache.size > 512) cache.clear(); cache.set(key, source); }
+    g.drawImage(source, x, y, w, h); return true;
+  }
+  const garment = (g, c) => sprite(g, 'garment_' + c, -168 / 256, -38 / 256, 336 / 256, 480 / 256);
+  const folded = (g, c) => sprite(g, 'folded_' + c, -104 / 256, -58 / 256, 208 / 256, 116 / 256);
+  const peg = (g, state) => sprite(g, ['peg_closed', 'peg_holding', 'peg_open'][state] || 'peg_closed', state === 2 ? -0.10 : -0.055, -0.08, state === 2 ? 0.20 : 0.11, 0.26);
+  function yard(g, L, W, H) {
+    const lawn = img('yard_lawn'); if (!lawn) return false;
+    const hh = L.u * 0.15; tile(g, 'yard_hedge', 0, L.grassTop - hh, W, hh, 'x');
+    const dh = H - L.grassTop, scale = Math.max(W / lawn.width, dh / lawn.height), sw = W / scale, sh = dh / scale; g.drawImage(lawn, (lawn.width - sw) / 2, 0, sw, sh, 0, L.grassTop, W, dh);
+    // the low porch (portrait) sits below every garment and outside all hook / illegal-tap ghost space
+    const porch = L.land ? null : img('ui_porch');
+    if (porch) { const last = L.rows.at(-1), floor = last.rope + L.s * 1.62, ph = L.u * 0.22; if (L.grassTop - ph >= floor) { const pw = ph * porch.width / porch.height; sprite(g, 'ui_porch', W - pw, L.grassTop - ph, pw, ph); } }
+    return true;
+  }
+  function tile(g, id, x, y, w, h, axis) {
+    const im = img(id); if (!im) return;
+    const scale = axis === 'x' ? h / im.height : w / im.width, tw = im.width * scale, th = im.height * scale;
+    g.save(); g.beginPath(); g.rect(x,y,w,h); g.clip();
+    // Half-pixel overlap prevents antialias cracks between adjoining tiles.
+    for(let yy=y,row=0; yy<y+h-.01; yy+=axis==='y'?Math.max(1,th-.5):h,row++) for(let xx=x; xx<x+w-.01; xx+=axis==='x'?Math.max(1,tw-.5):w) {
+      if(axis==='y'&&row%2&&/^(pole|stand_leg)$/.test(id)){g.save();g.translate(xx,yy+th);g.scale(1,-1);g.drawImage(im,0,0,tw,th);g.restore();}
+      else g.drawImage(im,xx,yy,tw,th);
+    }
+    g.restore();
+  }
+  function plank(g,x,y,w,h){
+    const im=img('stand_board');if(!im)return;const scale=h/im.height,cap=Math.min(im.width*.12,im.height*.5),cw=cap*scale;
+    g.drawImage(im,0,0,cap,im.height,x,y,cw,h);g.drawImage(im,im.width-cap,0,cap,im.height,x+w-cw,y,cw,h);
+    g.save();g.beginPath();g.rect(x+cw,y,w-cw*2,h);g.clip();const sw=im.width-cap*2,tw=sw*scale;for(let xx=x+cw;xx<x+w-cw;xx+=tw)g.drawImage(im,cap,0,sw,im.height,xx,y,tw,h);g.restore();
+  }
+  function pole(g, px, pw, top, bot) { tile(g,'pole',px,top,pw,bot-top,'y'); sprite(g,'pole_cap',px-pw*.15,top-pw*.62,pw*1.30,pw*.94); }
+  // A two-bone cutout rig. Both painted segments keep their natural aspect and fixed length.
+  // Animate joint angles from the shoulder outward. No hand-target IK branch can pull an elbow into the torso.
+  // angles = [upper-arm angle from horizontal (90 = straight down, < 0 = above the shoulder), elbow bend (> 0 lifts the hand), wrist view 0 relaxed … 1 open palm]
+  function armGeometry(side, goal, angles=[82,4,0],holding=false,rise=0) {
+    const suffix=side?'right':'left',upper=img('tilly_arm_upper_'+suffix),fore=img('tilly_arm_rest_'+suffix),open=img('tilly_arm_fore_'+suffix);if(!upper||!fore||!open)return null;
+    const sign=side?1:-1,shoulder=[sign*.115,-.49-rise],upperScale=.105/upper.width;
+    const joints=(id,im)=>api.data.frames[id].joints.map(p=>[p[0]*im.width,p[1]*im.height]);
+    const [upperSocket,upperEnd]=joints('tilly_arm_upper_'+suffix,upper),[foreSocket,handPoint]=joints('tilly_arm_rest_'+suffix,fore),[openSocket,openHand]=joints('tilly_arm_fore_'+suffix,open);
+    const bone=(a,b)=>Math.hypot(b[0]-a[0],b[1]-a[1]);
+    // Both wrist views share one physical elbow-to-palm length.
+    const l1=bone(upperSocket,upperEnd)*upperScale,l2=.110,foreScale=l2/bone(foreSocket,handPoint),openScale=l2/bone(openSocket,openHand);
+    const lift=Math.max(0,Math.min(1,angles[2])),rad=Math.PI/180,ua=angles[0]*rad,fa=(angles[0]-angles[1])*rad;
+    const elbow=[shoulder[0]+sign*l1*Math.cos(ua),shoulder[1]+l1*Math.sin(ua)];
+    const hand=[elbow[0]+sign*l2*Math.cos(fa),elbow[1]+l2*Math.sin(fa)];
+    const grip=img('tilly_arm_grip_'+suffix),[gripSocket,gripHand]=joints('tilly_arm_grip_'+suffix,grip),gripScale=l2/bone(gripSocket,gripHand);
+    const contact=api.data.frames['tilly_arm_grip_'+suffix].grip.map((v,i)=>v*(i?grip.height:grip.width)),a=Math.atan2(hand[1]-elbow[1],hand[0]-elbow[0])-Math.atan2(gripHand[1]-gripSocket[1],gripHand[0]-gripSocket[0]);
+    const gx=(contact[0]-gripSocket[0])*gripScale,gy=(contact[1]-gripSocket[1])*gripScale,gripPoint=[elbow[0]+gx*Math.cos(a)-gy*Math.sin(a),elbow[1]+gx*Math.sin(a)+gy*Math.cos(a)];
+    return{side,holding,grip,gripSocket,gripHand,gripScale,gripPoint,upper,fore,open,openSocket,openHand,openScale,lift,shoulder,elbow,hand,upperScale,foreScale,upperSocket,foreSocket,upperEnd,handPoint,l1,l2,angles};
+  }
+  // Blend the two painted wrist views in a common elbow/palm coordinate system.
+  // Additive premultiplied alpha keeps the forearm opaque between hand views.
+  function foreView(rig) {
+    const phase=Math.round(rig.lift*20),key='fore:'+rig.side+':'+(rig.holding?'grip':phase);if(cache.has(key))return cache.get(key);
+    const cv=document.createElement('canvas');cv.width=156;cv.height=252;const g=cv.getContext('2d'),px=1200;
+    g.translate(78,30);g.scale(px,px);g.globalCompositeOperation='lighter';
+    const put=(im,a,b,scale,weight)=>{if(!weight)return;g.save();g.globalAlpha=weight;g.rotate(Math.PI/2-Math.atan2(b[1]-a[1],b[0]-a[0]));g.drawImage(im,-a[0]*scale,-a[1]*scale,im.width*scale,im.height*scale);g.restore();};
+    if(rig.holding)put(rig.grip,rig.gripSocket,rig.gripHand,rig.gripScale,1);
+    else{put(rig.fore,rig.foreSocket,rig.handPoint,rig.foreScale,1-phase/20);put(rig.open,rig.openSocket,rig.openHand,rig.openScale,phase/20);}
+    cache.set(key,cv);return cv;
+  }
+  // A rounded cutout of the painted skin bridges the overlapping elbow ends.
+  // It contains source pixels only: no procedural skin fill or fallback drawing.
+  function elbowView(rig){
+    const key='elbow:'+rig.side;if(cache.has(key))return cache.get(key);
+    const cv=document.createElement('canvas');cv.width=cv.height=96;const g=cv.getContext('2d'),im=rig.upper;
+    g.beginPath();g.arc(48,48,48,0,Math.PI*2);g.clip();g.drawImage(im,im.width*.30,im.height*.72,im.width*.40,im.height*.18,0,0,96,96);
+    cache.set(key,cv);return cv;
+  }
+  function arm(g, rig, part) {
+    if(!rig)return;
+    const segment=(im,anchor,tip,scale,start,end)=>{g.save();g.translate(start[0],start[1]);g.rotate(Math.atan2(end[1]-start[1],end[0]-start[0])-Math.atan2(tip[1]-anchor[1],tip[0]-anchor[0]));g.drawImage(im,0,0,im.width,im.height,-anchor[0]*scale,-anchor[1]*scale,im.width*scale,im.height*scale);g.restore();};
+    if(part==='upper'){g.drawImage(elbowView(rig),rig.elbow[0]-.0235,rig.elbow[1]-.0235,.047,.047);segment(rig.upper,rig.upperSocket,rig.upperEnd,rig.upperScale,rig.shoulder,rig.elbow);}
+    else{if(rig.holding){g.save();g.translate(...rig.gripPoint);g.rotate(Math.atan2(rig.hand[1]-rig.elbow[1],rig.hand[0]-rig.elbow[0])-Math.PI/2);sprite(g,'peg_closed',-.012,-.027,.024,.056);g.restore();}segment(foreView(rig),[78,30],[78,162],1/1200,rig.elbow,rig.hand);g.drawImage(elbowView(rig),rig.elbow[0]-.012,rig.elbow[1]-.012,.024,.024);}
+  }
+
+  // A hand raised above the shoulder and outside the face is drawn in front of the head (never in the hair, never over the face).
+  const frontArm = (rig) => !!rig && rig.hand[1] < rig.shoulder[1] && Math.abs(rig.hand[0]) > .2;
+  // Tilly: legs → attached upper arms → torso → lowered forearms → head → pocket peg → raised forearms.
+  function tilly(g, x, y, hc, P, t, blink) {
+    if (!api.ready) return false;
+    g.save(); g.translate(x, y); g.scale(hc, hc);
+    const ao = g.createRadialGradient(0, 0, 0, 0, 0, 0.28); ao.addColorStop(0, 'rgba(43,35,64,.25)'); ao.addColorStop(1, 'rgba(43,35,64,0)'); g.save(); g.scale(1, 0.2); g.beginPath(); g.arc(0, 0, 0.28, 0, 7); g.fillStyle = ao; g.fill(); g.restore();
+    g.translate(0, -P.hop); g.scale(1, P.sy);
+    sprite(g, 'tilly_legs', -0.12, -0.18, 0.24, 0.18);
+    const shrug=P.shrug||0,rigs=P.hands.map((h,i)=>armGeometry(i,h,P.arms[i],P.peg&&i===1,.012*shrug)),front=rigs.map(frontArm);
+    rigs.forEach(r=>arm(g,r,'upper'));
+    sprite(g, 'tilly_torso_pocket2', -0.235, -0.565, 0.47, 0.46);
+    rigs.forEach((r,i)=>front[i]||arm(g,r,'fore'));
+    const angle = Math.atan2(-P.look[1], P.look[0]) * 180 / Math.PI;
+    const gaze = Math.hypot(...P.look) < 0.3 ? 'c' : angle < 30 ? 'r' : angle < 67.5 ? 'ur' : angle < 112.5 ? 'u' : angle < 150 ? 'ul' : 'l';
+    const special = P.eyes === 'happy' ? 'happy' : blink > 0.45 ? 'blink' : P.widen > 1.05 ? 'ooh' : null;
+    g.save(); g.translate(0, -0.54 + .008 * shrug); g.rotate(P.headRot || 0); sprite(g, special ? 'tilly_head_' + special : 'tilly_gaze_' + gaze, -0.25, -0.51, 0.50, 0.54); g.restore();
+    if(!P.peg){g.save();g.translate(.060,-.34);sprite(g,'peg_closed',-.012,-.027,.024,.056);g.restore();}
+    rigs.forEach((r,i)=>front[i]&&arm(g,r,'fore'));
+    g.restore(); return true;
+  }
+  function tinted(id, colour) {
+    const key='tint:'+id+':'+colour;if(cache.has(key))return cache.get(key);
+    const im=img(id);if(!im)return null;const cv=document.createElement('canvas');cv.width=im.width;cv.height=im.height;const g=cv.getContext('2d');g.drawImage(im,0,0);g.globalCompositeOperation='multiply';g.fillStyle=colour;g.fillRect(0,0,cv.width,cv.height);g.globalCompositeOperation='destination-in';g.drawImage(im,0,0);cache.set(key,cv);return cv;
+  }
+  function silhouette(g,c,colour){
+    const key='alpha:'+c+':'+colour;let cv=cache.get(key);if(!cv){const im=img('garment_'+c);if(!im)return;cv=document.createElement('canvas');cv.width=im.width;cv.height=im.height;const h=cv.getContext('2d');h.drawImage(im,0,0);h.globalCompositeOperation='source-in';h.fillStyle=colour;h.fillRect(0,0,cv.width,cv.height);cache.set(key,cv);}g.drawImage(cv,-168/256,-38/256,336/256,480/256);
+  }
+  function basket(g,colour){
+    const key='basket:'+colour;let cv=cache.get(key);if(!cv){const im=img('basket'),ribbon=tinted('basket_ribbon_mask',colour);if(!im||!ribbon)return;cv=document.createElement('canvas');cv.width=im.width;cv.height=im.height;const h=cv.getContext('2d');h.drawImage(im,0,0);const layer=document.createElement('canvas');layer.width=im.width;layer.height=im.height;const r=layer.getContext('2d'),w=im.width*.88,rh=w*ribbon.height/ribbon.width;r.drawImage(ribbon,im.width*.06,im.height*.43,w,rh);r.globalCompositeOperation='destination-in';r.drawImage(im,0,0);h.drawImage(layer,0,0);cache.set(key,cv);}
+    const scale=Math.min(1.16/cv.width,.76/cv.height),w=cv.width*scale,h=cv.height*scale;g.drawImage(cv,-w/2,-h,w,h);
+  }
+  function bow(g,colour){const im=tinted('basket_bow_mask',colour);if(!im)return;const w=.36,h=w*im.height/im.width;g.drawImage(im,-w/2,-.52-h*.35,w,h);}
+  Object.assign(api, { silhouette, basket, bow, sprite, garment, folded, peg, yard, pole, tilly, armGeometry, frontArm, tile, plank, reset() { cache.clear(); } });
+  return (window.LL_ART = api);
+})();
+let LOADED = HEADLESS;                           // browser: true once the art is in and the level is built (drawing and input start then)
+/*ART-END*/
+
+// ---------- Tuning & levels ----------
+// SET: how many same-colour items together at a line's free end fold into a basket (one number for the whole game).
+const TUNING = { set: 3 };
+// A level: lines (left = post end, right = FREE end), each { cap: pegs, items: colour letters }; goal: baskets per colour.
+// Colours: R red socks, B blue shirts, Y yellow dresses, G green towels, P purple trousers, O orange hats.
+/*LEVELS-BEGIN*/
+const LEVEL_DATA = [
+  {"name": "Washing day", "beat": "teach", "teach": ["take-from-free-end", "match-or-empty", "run-must-fit", "three-fold", "dead-end"], "idea": "a short wordless demo before play: the red pair bounces off a blue end (colour), the yellow pair bounces off a full yellow line (space), and folding the yellows then dropping the blue on the emptied line ends in rain (dead end); then the hand guides four moves: fold the yellows, put the red pair on the empty line, fold the blues, fold the reds", "lines": [{"cap": 2, "items": "RB"}, {"cap": 4, "items": "BBRR"}, {"cap": 3, "items": "YY"}, {"cap": 2, "items": "GY"}], "goal": {"R": 1, "B": 1, "Y": 1}, "tutor": {"steps": [{"ghost": ["B>A"]}, {"ghost": ["C>D"]}, {"ghost": ["D>C", "A>C"]}, "D>C", "B>C", "A>B", "A>C"]}},
+  {"name": "First wash", "beat": "open", "teach": [], "idea": "two lines end in red: bring them together and the reds fold; the green pair then gives the last red a free line", "lines": [{"cap": 5, "items": "GRGBG"}, {"cap": 6, "items": "BRYRR"}, {"cap": 4, "items": "BR"}, {"cap": 6, "items": "RG"}], "goal": {"R": 2, "B": 1}},
+  {"name": "Greens first", "beat": "use", "teach": ["fold-a-no-basket-colour"], "idea": "no empty line: fold the greens (no basket) first, because their pegs are where the reds land; the red merge that looks closer loses", "insight": "junkFold", "lines": [{"cap": 5, "items": "BRGG"}, {"cap": 5, "items": "YYR"}, {"cap": 4, "items": "BGRR"}, {"cap": 7, "items": "RGBRG"}], "goal": {"R": 2, "B": 1}},
+  {"name": "Blue to the workbench", "beat": "develop", "teach": ["empty-line-is-a-workbench"], "idea": "the empty line is a workbench: park A's blue there so D's blue pair folds on it and the line is free again; the obvious blue merge (A onto B) loses four moves later", "lines": [{"cap": 5, "items": "GRGRB"}, {"cap": 5, "items": "BBYB"}, {"cap": 4, "items": "YYPR"}, {"cap": 4, "items": "GGBB"}, {"cap": 6, "items": ""}], "goal": {"R": 1, "B": 2, "Y": 1}, "insight": "workbenchFold"},
+  {"name": "Lift the red", "beat": "develop", "teach": ["lift-and-return"], "idea": "lift C's top red onto a line, let the purples fold beneath it, and put it back; the obvious yellow merge is right", "insight": "liftAndReturn", "lines": [{"cap": 4, "items": "BPY"}, {"cap": 4, "items": "YPYB"}, {"cap": 6, "items": "BRPRB"}, {"cap": 3, "items": "BYR"}, {"cap": 6, "items": "GPBY"}], "goal": {"R": 1, "B": 2}},
+  {"name": "Two pegs only", "beat": "twist", "teach": ["small-line-parking"], "idea": "a two-peg line can never fold, but it can hold a pair: park the yellows there to free the long lines; only the two green openings are safe, the yellow merge and every other dump lose three moves later", "lines": [{"cap": 2, "items": "YG"}, {"cap": 5, "items": "GPBY"}, {"cap": 3, "items": "RBG"}, {"cap": 5, "items": "BGRPY"}, {"cap": 4, "items": "BBRB"}, {"cap": 4, "items": ""}], "goal": {"R": 1, "B": 2, "Y": 1}, "insight": "smallLine"},
+  {"name": "One red stays behind", "beat": "combine", "teach": ["overflow-fold"], "idea": "two reds onto two reds fold three and leave one: that leftover is the landing spot for the last reds, while the two-peg line pairs the yellows", "lines": [{"cap": 3, "items": "RRY"}, {"cap": 4, "items": "RPG"}, {"cap": 4, "items": "YRPG"}, {"cap": 7, "items": "GGBRRGB"}, {"cap": 2, "items": "YB"}, {"cap": 4, "items": ""}], "goal": {"R": 2, "B": 1, "Y": 1}, "insight": "overflowFold"},
+  {"name": "Short lines empty themselves", "beat": "test", "teach": ["clear-a-line-by-moving-home"], "idea": "a 3-peg line empties when its whole stack goes home: the lone red waits on the empty line, the yellows fold away, and the emptied short lines take the blues and the purples; 5 of 7 openings lose three moves later", "lines": [{"cap": 3, "items": "YGB"}, {"cap": 5, "items": "GYPY"}, {"cap": 3, "items": "YYR"}, {"cap": 5, "items": "BRPBR"}, {"cap": 6, "items": "GGOY"}, {"cap": 6, "items": ""}], "goal": {"R": 1, "B": 1, "Y": 2}, "insight": "clearByMove"},
+  {"name": "Two waiting lines", "beat": "test", "teach": ["two-empty-lines"], "idea": "two empty lines of different lengths: the lone green takes the two-peg line for good, the red pair takes the three-peg line where its third red folds; 6 of 8 openings lose", "insight": "twoEmptyLines", "lines": [{"cap": 5, "items": "YRROP"}, {"cap": 4, "items": "YPYB"}, {"cap": 5, "items": "BRRG"}, {"cap": 4, "items": "ORRB"}, {"cap": 2, "items": ""}, {"cap": 3, "items": ""}], "goal": {"R": 2, "B": 1, "Y": 1}},
+  {"name": "The buried reds", "beat": "test", "teach": ["fold-when-uncovered"], "idea": "three reds hang buried under a yellow and a green: once those two leave, the reds fold by themselves; the purple that completes the trio must come from B, not from A (that fold loses)", "insight": "sourceFold", "lines": [{"cap": 5, "items": "BBP"}, {"cap": 7, "items": "BGYPGPR"}, {"cap": 7, "items": "PGOROR"}, {"cap": 6, "items": "YRRRYG"}, {"cap": 7, "items": "PP"}], "goal": {"R": 2, "B": 1, "Y": 1}},
+  {"name": "Two baskets at once", "beat": "peak", "teach": ["chain-fold"], "idea": "drop the purple on D's purple pair: the purples fold, the three reds buried beneath fold in the same move, and D opens for the last blue and yellow", "insight": "chainFold", "lines": [{"cap": 6, "items": "PP"}, {"cap": 8, "items": "YYPOPR"}, {"cap": 6, "items": "GBROR"}, {"cap": 8, "items": "BYRRRP"}, {"cap": 5, "items": "OPBGG"}], "goal": {"R": 2, "B": 1, "Y": 1}},
+];
+/*LEVELS-END*/
+
+// ---------- Rules core (pure; shared by the game, tools/solver.js, tools/playtest-api.js and tools/bench.js) ----------
+// A state is { lines: [{ cap, items: [colour, ...] }], baskets: { colour: count }, goal: { colour: count }, set }.
+// Never change these semantics without updating the solver, PLAYTEST rules and the concept (concept.md → The rules).
+const RULES = (function () {
+  function fromLevel(D, set = TUNING.set) {
+    const st = { set, goal: Object.assign({}, D.goal), baskets: {},
+      lines: D.lines.map((L) => ({ cap: L.cap, items: Array.isArray(L.items) ? L.items.slice() : L.items.split('') })) };
+    for (const c in st.goal) st.baskets[c] = 0;
+    for (let i = 0; i < st.lines.length; i++) foldLine(st, i);          // a level may not start with a full set, but be safe
+    return st;
+  }
+  function clone(st) {
+    return { set: st.set, goal: st.goal, baskets: Object.assign({}, st.baskets),
+      lines: st.lines.map((L) => ({ cap: L.cap, items: L.items.slice() })) };
+  }
+  // the run at the free end: { colour, n } (n = 0 on an empty line)
+  function endRun(L) {
+    const it = L.items, n0 = it.length;
+    if (!n0) return { colour: null, n: 0 };
+    const c = it[n0 - 1];
+    let n = 1;
+    while (n < n0 && it[n0 - 1 - n] === c) n++;
+    return { colour: c, n };
+  }
+  // why a move from line a to line b is not allowed ('' = legal)
+  function whyNot(st, a, b) {
+    if (a === b) return 'same line';
+    const A = st.lines[a], B = st.lines[b];
+    if (!A || !B) return 'no such line';
+    const r = endRun(A);
+    if (!r.n) return 'empty';
+    const free = B.cap - B.items.length;
+    if (B.items.length && B.items[B.items.length - 1] !== r.colour) return 'colour';
+    if (free < r.n) return 'space';
+    return '';
+  }
+  function legalMoves(st) {
+    const out = [];
+    for (let a = 0; a < st.lines.length; a++) for (let b = 0; b < st.lines.length; b++) if (!whyNot(st, a, b)) out.push([a, b]);
+    return out;
+  }
+  // fold every full set sitting at the free end of line i; returns [{ colour, line }]
+  function foldLine(st, i) {
+    const L = st.lines[i], folds = [];
+    for (;;) {
+      const r = endRun(L);
+      if (r.n < st.set) break;
+      L.items.length -= st.set;
+      st.baskets[r.colour] = (st.baskets[r.colour] || 0) + 1;
+      folds.push({ colour: r.colour, line: i });
+    }
+    return folds;
+  }
+  // apply a legal move in place; returns { colour, n, from, to, folds } or null if illegal
+  function apply(st, a, b) {
+    if (whyNot(st, a, b)) return null;
+    const r = endRun(st.lines[a]);
+    st.lines[a].items.length -= r.n;
+    for (let k = 0; k < r.n; k++) st.lines[b].items.push(r.colour);
+    const folds = foldLine(st, b).concat(foldLine(st, a));
+    return { colour: r.colour, n: r.n, from: a, to: b, folds };
+  }
+  function isWin(st) { for (const c in st.goal) if ((st.baskets[c] || 0) < st.goal[c]) return false; return true; }
+  function isStuck(st) { return !isWin(st) && legalMoves(st).length === 0; }
+  function basketsLeft(st) { let n = 0; for (const c in st.goal) n += Math.max(0, st.goal[c] - (st.baskets[c] || 0)); return n; }
+  function key(st) { return st.lines.map((L) => L.items.join('')).join('|') + '#' + Object.keys(st.goal).map((c) => st.baskets[c] || 0).join(','); }
+  return { fromLevel, clone, endRun, whyNot, legalMoves, apply, foldLine, isWin, isStuck, basketsLeft, key };
+})();
+
+
+// ---------- Deterministic RNG (state lives in S, so snapshots replay exactly) ----------
+// Laundry Lines has no randomness after a level starts; grand() stays for future generated content.
+function mulberry32(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function grand() { let t = (S.rs = (S.rs + 0x6D2B79F5) | 0); t = Math.imul(t ^ t >>> 15, 1 | t); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+const rand = (a = 0, b = 1) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = (t) => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+
+// ---------- Playables SDK bridge (falls back to localStorage outside YouTube) ----------
+const YT = (typeof ytgame !== 'undefined' && ytgame.IN_PLAYABLES_ENV) ? ytgame : null;
+const URLQ = new URLSearchParams(location.search);
+// dev mode: level picker, [ ] hotkeys, ?level=N. Local server or ?dev only; never inside YouTube.
+const DEV = !YT && URLQ.get('dev') !== '0' && (/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) || URLQ.has('dev'));
+const SAVE_KEY = 'laundry-lines-save-v1';
+let saveLoaded = false;
+
+// The save: { level: 1..N, best: 0..N, done?: true }. done = the player is on the end card after the last level (N).
+async function loadSave() {
+  const N = LEVEL_DATA.length, fresh = { level: 1, best: 0, done: false };
+  try {
+    const raw = YT ? await YT.game.loadData() : localStorage.getItem(SAVE_KEY);
+    if (!raw || typeof raw !== 'string') return fresh;
+    const o = JSON.parse(raw);                               // tolerate old, odd or corrupt saves: keep only valid integers
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return fresh;
+    const int = (v) => Number.isSafeInteger(v);
+    const over = int(o.level) && o.level > N;                // an old build wrapped past the last level and saved 12: that player has finished
+    const level = over ? N : int(o.level) && o.level >= 1 ? o.level : 1;
+    const best = int(o.best) && o.best >= 0 ? Math.min(o.best, N) : 0;
+    return { level, best, done: level === N && (over || o.done === true) };
+  } catch (e) { /* corrupt or unavailable: start fresh */ }
+  return fresh;
+}
+const lastWin = () => S.state === 'win' && S.level >= LEVEL_DATA.length;   // the last level is won: the end card (no more content)
+// the level a save should hold now: on a win screen the next one (after the last level: the last one, with done), else the current one
+const saveLevel = () => (S.state === 'win' ? Math.min(S.level + 1, LEVEL_DATA.length) : S.level);
+function persist(level = saveLevel()) {
+  if (!saveLoaded) return;                                   // cert: await loadData before saveData
+  const o = { level: clamp(level | 0, 1, LEVEL_DATA.length), best: clamp(S.best | 0, 0, LEVEL_DATA.length) };
+  if (lastWin()) o.done = true;
+  const data = JSON.stringify(o);
+  try { if (YT) YT.game.saveData(data).catch(() => {}); else localStorage.setItem(SAVE_KEY, data); } catch (e) {}
+}
+
+// ---------- Audio (respects YouTube mute; no sound before the first input) ----------
+const AU = { ctx: null, master: null, enabled: YT ? YT.system.isAudioEnabled() : true };
+function audioInit() {
+  if (AU.ctx) return;
+  try { AU.ctx = new (window.AudioContext || window.webkitAudioContext)(); AU.master = AU.ctx.createGain(); AU.master.connect(AU.ctx.destination); setAudio(AU.enabled); } catch (e) {}
+}
+function setAudio(on) {
+  AU.enabled = on;
+  if (AU.master) AU.master.gain.value = on ? 0.5 : 0;
+  if (AU.ctx) { if (on && !S.paused) AU.ctx.resume(); else AU.ctx.suspend(); }   // muted or paused: the device stays suspended
+}
+if (YT) YT.system.onAudioEnabledChange(setAudio);
+// Every sound is synthesized here; nothing plays in S.sim, while paused/muted, or before audioInit() (the first input).
+const canPlay = () => !S.sim && AU.ctx && AU.enabled && !S.paused && !S.demo;   // the tutorial replay is silent
+function beep(freq, dur = 0.08, type = 'sine', delay = 0, vol = 0.3, f1 = 0, lp = 0) {
+  if (!canPlay()) return;
+  const c = AU.ctx, o = c.createOscillator(), g = c.createGain(), t = c.currentTime + delay;
+  o.type = type; o.frequency.setValueAtTime(freq, t); if (f1) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + Math.min(0.01, dur * 0.3)); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  let out = o;
+  if (lp) { const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = lp; o.connect(f); out = f; }
+  out.connect(g); g.connect(AU.master); o.start(t); o.stop(t + dur + 0.02);
+}
+let NOISE = null;
+function noise(dur, delay, vol, type, f0, f1 = f0, q = 1, attack = 0.004) {
+  if (!canPlay()) return;
+  const c = AU.ctx, t = c.currentTime + delay;
+  if (!NOISE) { NOISE = c.createBuffer(1, c.sampleRate, c.sampleRate); const d = NOISE.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+  const src = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
+  src.buffer = NOISE; src.loop = true; f.type = type; f.Q.value = q;
+  f.frequency.setValueAtTime(f0, t); if (f1 !== f0) f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + attack); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  src.connect(f); f.connect(g); g.connect(AU.master); src.start(t, Math.random() * 0.5); src.stop(t + dur + 0.05);
+}
+function twang(delay = 0) {                                  // a plucked rope: 110 Hz with a fast vibrato
+  if (!canPlay()) return;
+  const c = AU.ctx, t = c.currentTime + delay, o = c.createOscillator(), l = c.createOscillator(), lg = c.createGain(), g = c.createGain();
+  o.frequency.value = 110; l.frequency.value = 9; lg.gain.value = 7; l.connect(lg); lg.connect(o.frequency);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.22, t + 0.01); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+  o.connect(g); g.connect(AU.master); o.start(t); l.start(t); o.stop(t + 0.32); l.stop(t + 0.32);
+}
+const CHIME = [523.25, 659.25, 783.99, 880, 1046.5, 1318.5, 1568];      // C5 E5 G5 A5 C6 E6 G6: one step per filled basket
+const SFX = {
+  lift: () => { noise(0.025, 0, 0.32, 'bandpass', 2200, 2200, 4, 0.002); beep(600, 0.06, 'sine', 0, 0.16, 900); },
+  drop: () => { noise(0.025, 0, 0.22, 'bandpass', 1500, 1500, 4, 0.002); beep(700, 0.06, 'sine', 0, 0.1, 480); },
+  fly: (d) => noise(d + 0.06, 0, 0.12, 'lowpass', 400, 2000, 0.7, d * 0.45),
+  peg: (n = 1) => { for (let k = 0; k < n; k++) beep(880 * Math.pow(1.06, k), 0.04, 'triangle', k * 0.035, 0.2); noise(0.02, 0, 0.16, 'bandpass', 2600, 2600, 5, 0.002); },
+  fwump: () => { beep(220, 0.12, 'sine', 0, 0.4, 110); noise(0.1, 0, 0.1, 'lowpass', 500, 200, 0.7); },
+  fold: (k = 0) => { const f = CHIME[clamp(k, 0, CHIME.length - 1)]; beep(f, 0.4, 'sine', 0, 0.2); beep(f * 2, 0.22, 'triangle', 0.01, 0.05); },
+  bad: () => { beep(180, 0.07, 'square', 0, 0.09, 0, 900); beep(150, 0.08, 'square', 0.09, 0.09, 0, 900); twang(0.02); },
+  win: () => { [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => beep(f, 0.24, 'triangle', i * 0.09, 0.2)); noise(0.8, 0, 0.09, 'bandpass', 600, 600, 0.8, 0.35); },
+  stuck: () => { beep(392, 0.5, 'sine', 0, 0.12, 370); beep(294, 0.7, 'sine', 0.22, 0.1, 280); },   // the dead end: a gentle, neutral two-note fall
+  clack: () => { noise(0.025, 0, 0.22, 'bandpass', 2200, 2200, 4, 0.002); beep(600, 0.06, 'sine', 0, 0.11, 900); },   // the lift peg at 70 %
+};
+
+// ---------- Look (design/art-bible.md §1: one hue + one silhouette per garment kind; ink outline on everything tappable) ----------
+const COL = { R: '#D02435', O: '#F47A1F', Y: '#FFE45C', G: '#1D9A6C', P: '#5E2A96', B: '#45A0FF' };
+const INKC = '#2B2340', OUT = 'rgba(43,35,64,0.8)', CREAM = '#FFF6E6';
+const hexRGB = (h) => { const n = parseInt(h.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; };
+const mix = (a, b, t) => '#' + hexRGB(a).map((v, i) => Math.round(v + (hexRGB(b)[i] - v) * t).toString(16).padStart(2, '0')).join('');
+const SH = {};                                              // the shade of each colour (the basket bow's knot)
+for (const c in COL) SH[c] = mix(COL[c], INKC, 0.2);
+const rgba = (h, a) => { const [r, g, b] = hexRGB(h); return `rgba(${r},${g},${b},${a})`; };
+const varOf = (i, k) => (i * 7 + k * 3) % 3;                 // per-item detail variant (visual only; never the outline, hue or height)
+const GH = { O: 0.70, B: 1.04, G: 1.16, R: 1.20, P: 1.35, Y: 1.45 };   // hanging heights (u): silhouettes differ in height first
+
+// ---------- State ----------
+// S.st: the RULES state (truth). S.V: what the lines/baskets show right now (lags S.st while an animation plays).
+const S = { level: 1, state: 'play', stateT: 0, time: 0, rs: 1, sim: false, paused: false, best: 0,
+  cfg: null, st: null, moves: [], sel: -1, V: null, q: [], fx: [], folds: [], shake: null, drag: null,
+  vt: 0, endShown: false, endT: 0, devOpen: false, seen: null, repeat: false,
+  tut: { step: 0, off: false }, demo: null, demoPending: false, demoWait: 0, visitLevel: 0, hookOff: [], ghostQ: [] };
+
+const viewOf = (st) => ({ lines: st.lines.map((L) => L.items.slice()), baskets: Object.assign({}, st.baskets) });
+function startLevel(n) {
+  const D = LEVEL_DATA[(n - 1) % LEVEL_DATA.length];
+  Object.assign(S, { level: n, cfg: D, state: 'play', stateT: 0, time: 0, rs: n * 7919 + 1, st: RULES.fromLevel(D), moves: [],
+    sel: -1, q: [], fx: [], folds: [], shake: null, drag: null, endShown: false, endT: 0, devOpen: false, demo: null });
+  S.V = viewOf(S.st);
+  // tutorial (teach levels): the hand restarts with every try; the demo replay and the hook markers once per level visit
+  // the script: string steps are hand moves; {ghost:[moves]} steps are faded replays played where the script reaches them.
+  // Ghosts before the first hand move (and the old tutor.demo) play once per level visit; later ghosts play on every try.
+  S.tut = { step: 0, off: false, ghosts: [] }; S.ghostQ = []; S.demoPending = false;
+  const lead = leadGhosts(D);
+  while (tutorSteps() && isGhost(tutorSteps()[S.tut.step])) S.tut.step++;
+  if (S.visitLevel !== n) {
+    S.visitLevel = n; S.hookOff = []; S.demoWait = 0;
+    if (!S.sim && lead.length) { S.ghostQ = lead; S.demoPending = true; }
+  }
+  S.seen = new Set([RULES.key(S.st)]); S.repeat = false;   // positions met this try (the start included)
+  if (RULES.isWin(S.st)) finish(true); else if (RULES.isStuck(S.st)) finish(false);   // a broken level, but never hang
+}
+
+// ---------- Simulation (the verb) ----------
+function update(dt) { S.stateT += dt; if (S.state === 'play') S.time += dt; }
+// lift the free-end run of line i
+function select(i) {
+  if (S.state !== 'play' || !S.st.lines[i] || !S.st.lines[i].items.length) return false;
+  S.sel = i; SFX.lift();
+  return true;
+}
+function putBack() { if (S.sel >= 0) { S.sel = -1; SFX.drop(); } }
+// move the run at line a's free end onto line b; every rule decision is RULES'
+function tryMove(a, b) {
+  if (S.state !== 'play') return { ok: false, why: 'over' };
+  const why = RULES.whyNot(S.st, a, b);
+  if (why) {
+    if (!S.sim && S.st.lines[b]) { S.shake = { line: b, why, n: RULES.endRun(S.st.lines[a] || { items: [] }).n, t: 0 }; SFX.bad(); }
+    return { ok: false, why };
+  }
+  const pre = S.sim ? null : RULES.clone(S.st);
+  const starts = S.sim ? null : liftedPositions(a);
+  const res = RULES.apply(S.st, a, b);
+  S.moves.push([a, b]); S.sel = -1; S.drag = null;
+  const key = RULES.key(S.st);
+  S.repeat = S.seen.has(key); S.seen.add(key);               // back in a position already met this try
+  if (!S.sim) { queueMove(pre, res, starts); S.q[S.q.length - 1].rep = S.repeat; }
+  const tutor = tutorFollow(a, b), ghosts = S.tut.ghosts;
+  if (RULES.isWin(S.st)) finish(true); else if (RULES.isStuck(S.st)) finish(false);
+  if (S.state !== 'play') { S.ghostQ = []; S.demoPending = false; }   // a won or stuck board plays no more ghosts
+  return { ok: true, res, repeat: S.repeat, tutor, ghosts: S.state === 'play' ? ghosts : [] };
+}
+function finish(won) {
+  if (S.state !== 'play') return;
+  S.state = won ? 'win' : 'stuck'; S.stateT = 0; S.sel = -1; S.drag = null;
+  if (S.sim) return;
+  if (won) { S.best = Math.max(S.best, S.level); persist(); if (YT && Number.isInteger(S.best)) YT.engagement.sendScore({ value: S.best }).catch(() => {}); }
+}
+function restart() { startLevel(S.level); SFX.drop(); }
+// ---------- Tutorial (teach levels; data: LEVEL_DATA[n].tutor = { steps: ['B>C', …], demo: ['A>D', …] }) ----------
+const parseMove = (m) => { const r = /^\s*([A-Ga-g])\s*>?\s*([A-Ga-g])\s*$/.exec(String(m)); return r ? [r[1].toUpperCase().charCodeAt(0) - 65, r[2].toUpperCase().charCodeAt(0) - 65] : null; };
+const tutorSteps = () => (S.cfg && S.cfg.tutor && Array.isArray(S.cfg.tutor.steps) ? S.cfg.tutor.steps : null);
+const isGhost = (st) => !!(st && typeof st === 'object' && Array.isArray(st.ghost));
+function leadGhosts(D) {                                     // tutor.demo (old format) + the ghost steps before the first hand move
+  const T = D.tutor || {}, out = [];
+  if (Array.isArray(T.demo) && T.demo.length) out.push(T.demo);
+  for (const st of T.steps || []) { if (!isGhost(st)) break; if (st.ghost.length) out.push(st.ghost); }
+  return out;
+}
+const teachLevel = () => !!(S.cfg && S.cfg.beat === 'teach');
+// a legal move either follows the hand (it moves on) or leaves the script (the hand is gone for this try)
+function tutorFollow(a, b) {
+  const steps = tutorSteps();
+  if (!steps || S.tut.off || S.tut.step >= steps.length) return undefined;
+  S.tut.ghosts = [];
+  const m = parseMove(steps[S.tut.step]);
+  if (m && m[0] === a && m[1] === b) {
+    S.tut.step++;
+    while (S.tut.step < steps.length && isGhost(steps[S.tut.step])) S.tut.step++;   // owner rule: no replay after the player's moves (it would point at a mistake)
+    return S.tut.step < steps.length ? 'next' : 'done';
+  }
+  S.tut.off = true; S.ghostQ = []; S.demoPending = false; return 'off';   // the hand and every remaining ghost stop for this try
+}
+// the demo: a ghost replay of a losing move on a CLONE of the start (S.st is never touched), then rewind and reset.
+// It only drives the view (S.V, S.q, S.folds); every frame of it is an effect, so it never runs in S.sim.
+function startDemo(list) {                                  // a ghost replay from the CURRENT real position (S.st is cloned, never touched)
+  const moves = (list || []).map(parseMove);
+  if (!moves.length || moves.some((m) => !m)) return;
+  S.sel = -1; S.drag = null; S.q = []; S.folds = []; S.fx = [];
+  S.V = viewOf(S.st);
+  S.demo = { phase: 'play', t: 0, T: 0, k: 0, gap: 0, moves, st: RULES.clone(S.st), steps: [], stuck: false, hold: 1.2, start: viewOf(S.st), j: -1, rt: 0 };
+}
+function demoStep(d) {
+  const [a, b] = d.moves[d.k++], why = RULES.whyNot(d.st, a, b);
+  if (why === 'same line' || why === 'no such line' || why === 'empty') { endDemo(true); return; }   // bad demo data: skip quietly
+  if (why) {                                                   // a refused move: played exactly like a real illegal tap (lift, 40 % fly, spring back, ✕, twang)
+    d.ref = { a, b, why, n: RULES.endRun(d.st.lines[a]).n, t: 0, shook: false }; S.sel = a; return;
+  }
+  d.lastIllegal = false;
+  const pre = RULES.clone(d.st), res = RULES.apply(d.st, a, b);
+  d.steps.push({ a, b, n: res.n, c: res.colour, fromSlot: pre.lines[a].items.length - res.n, toSlot: pre.lines[b].items.length,
+    pre: pre.lines.map((l) => l.items.slice()), post: d.st.lines.map((l) => l.items.slice()), folded: res.folds.length > 0 });
+  queueMove(pre, res, null);
+  const q = S.q[S.q.length - 1]; q.fly /= 0.8; q.dur /= 0.8;   // the bad move plays at 0.8x
+}
+function rewindStep(d) {                                       // set the view for rewinding step d.j (its run flies home)
+  const st = d.steps[d.j];
+  if (st.folded) { S.V.lines = st.pre.map((x) => x.slice()); st.flyBack = false; return; }   // a fold cannot unfold in flight: snap
+  const v = st.post.map((x) => x.slice()); v[st.b].length -= st.n; S.V.lines = v; st.flyBack = true;
+}
+function demoTick(dt) {
+  if (S.demoPending && !S.demo) {                            // the next queued ghost starts once the board has settled
+    if (S.state !== 'play' || !S.ghostQ.length) { S.demoPending = false; S.ghostQ = []; }
+    else if (!S.q.length && !S.folds.length && S.sel < 0 && !(S.drag && S.drag.on)) {
+      if ((S.demoWait += dt) >= (S.moves.length ? 0.35 : 0.6)) { S.demoWait = 0; startDemo(S.ghostQ.shift()); S.demoPending = S.ghostQ.length > 0; }
+    }
+  }
+  const d = S.demo; if (!d) return;
+  d.t += dt; d.T += dt;
+  if (d.ref) {                                                 // the refusal beat: lifted 0.3 s, then the bounce (0.55 s), then put back
+    const r = d.ref; r.t += dt;
+    if (!r.shook && r.t >= 0.3) { r.shook = true; S.shake = { line: r.b, why: r.why, n: r.n, t: 0 }; }
+    if (r.t >= 0.85) {
+      S.sel = -1; d.ref = null; d.lastIllegal = true; d.gap = 0;
+      if (d.k >= d.moves.length) { d.phase = 'hold'; d.t = 0; d.stuck = false; d.hold = d.steps.length ? 0.6 : 0.4; }   // the last move was refused: end soon (VIS-6)
+    }
+    return;
+  }
+  if (d.phase === 'play') {
+    if (S.q.length || S.folds.length) return;
+    if ((d.gap += dt) < (d.k ? 0.45 : 0.35)) return;
+    d.gap = 0;
+    if (d.k < d.moves.length) { demoStep(d); return; }
+    d.stuck = !d.lastIllegal && RULES.isStuck(d.st);            // a demo ending on a refusal never shows the stuck picture
+    d.hold = d.lastIllegal ? (d.steps.length ? 0.6 : 0.4) : d.stuck ? 1.6 : 1.2;   // a dead end: the lines dim and nothing moves for a calm beat
+    d.phase = 'hold'; d.t = 0;
+  } else if (d.phase === 'hold') {
+    if (d.t < d.hold) return;
+    if (d.lastIllegal && !d.steps.length) { d.phase = 'reset'; d.t = 0; return; }   // nothing moved: no rewind beat
+    d.phase = 'rewind'; d.t = 0; S.fx = []; d.j = d.steps.length - 1; d.rt = 0; d.per = 0.6 / Math.max(1, d.steps.length);
+    if (d.j >= 0) rewindStep(d);
+  } else if (d.phase === 'rewind') {
+    d.rt += dt;
+    while (d.j >= 0 && d.rt >= d.per) {
+      S.V.lines = d.steps[d.j].pre.map((x) => x.slice()); d.j--; d.rt -= d.per;
+      if (d.j >= 0) rewindStep(d);
+    }
+    if (d.j < 0 && (d.steps.length || d.rt >= 0.6)) { S.V.lines = d.start.lines.map((x) => x.slice()); S.V.baskets = Object.assign({}, d.start.baskets); d.phase = 'reset'; d.t = 0; }   // nothing moved: still show the ◀◀ beat
+  } else if (d.phase === 'reset' && d.t >= 0.25) endDemo(false);
+}
+function endDemo(skipped) {
+  S.demo = null; S.q = []; S.folds = []; S.fx = []; S.shake = null; S.sel = -1;
+  if (skipped) { S.ghostQ = []; S.demoPending = false; } else S.demoPending = S.ghostQ.length > 0;   // a skip ends every queued ghost too
+  S.V = viewOf(S.st);                                          // the real current position, untouched
+  if (!skipped) SFX.clack();
+}
+function skipDemo() { const was = !!(S.demo || S.demoPending); S.demoPending = false; S.ghostQ = []; if (S.demo) endDemo(true); return was; }
+// the hand's current lesson: tap line a, then line b (or only b once a is lifted); null = no hand now
+function handPlan() {
+  if (S.sim || S.state !== 'play' || S.demo || S.demoPending || S.devOpen) return null;
+  const steps = tutorSteps();
+  if (!steps || S.tut.off || S.tut.step >= steps.length || S.q.length || S.folds.length || (S.drag && S.drag.on) || S.shake) return null;   // no route through a refusal (VIS-2)
+  const m = parseMove(steps[S.tut.step]);
+  if (!m || !S.V.lines[m[0]] || !S.V.lines[m[1]] || !S.V.lines[m[0]].length) return null;
+  if (S.sel >= 0 && S.sel !== m[0]) return null;
+  return { a: m[0], b: m[1], lifted: S.sel === m[0] };
+}
+
+// ---------- Animation (visual only; never runs in S.sim) ----------
+// FX: render-side state that is not part of the level (hit-stop, lift hint, Tilly's mood, rope wobbles). Reset when S.V is replaced.
+const FX = { v: null, stop: 0, sel: -1, liftT: 9, hint: null, pleased: 0, pose: '', poseAt: 0, blinkAt: 2, dips: [], bsq: {}, pile: 9,
+  shk: null, lk: '', lc: 0, endFx: false, clouds: null, repOn: false, repT: 9, quake: 9, hp: null, hk: '', handT: 0, sag: [], bdone: {}, heart: 9 };
+function fxReset() { Object.assign(FX, { v: S.V, stop: 0, sel: -1, liftT: 9, hint: null, pleased: 0, dips: [], bsq: {}, pile: 9, shk: null, lk: '', endFx: false, repOn: false, repT: 9, quake: 9, hp: null, hk: '', handT: 0, sag: [], bdone: {}, heart: 9 }); }
+const easeOut = (t) => 1 - (1 - t) * (1 - t);
+const easeOutBack = (t) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); };
+// one queued step per move: the run flies a → b as a little train; on landing the folds become free-running fold effects
+function queueMove(pre, res, starts) {
+  const a = res.from, b = res.to, n = res.n;
+  const v1 = pre.lines.map((L) => L.items.slice());
+  const fromSlot = v1[a].length - n, toSlot = v1[b].length;
+  v1[a].length -= n;
+  const mid = v1.map((x) => x.slice());
+  for (let k = 0; k < n; k++) mid[b].push(res.colour);
+  // where each fold sits on `mid`, and which basket it fills (-1 = the spare pile)
+  const after = mid.map((x) => x.slice()), cnt = Object.assign({}, pre.baskets), folds = [];
+  for (const f of res.folds) {
+    const k0 = after[f.line].length - S.st.set;
+    const m = cnt[f.colour] || 0, need = S.st.goal[f.colour] || 0;
+    folds.push({ line: f.line, k0, c: f.colour, bi: m < need ? basketIndex(f.colour, m) : -1 });
+    after[f.line].length -= S.st.set; cnt[f.colour] = m + 1;
+  }
+  const fly = Math.min(0.38, 0.22 + 0.025 * Math.abs(a - b));
+  S.q.push({ a, b, n, c: res.colour, fromSlot, toSlot, starts, t: 0, fly, dur: fly + (n - 1) * 0.03, v1, mid, after, folds, started: false });
+}
+function basketIndex(c, k) { let i = 0; for (const g in S.st.goal) { if (g === c) return i + k; i += S.st.goal[g]; } return -1; }
+function landStep(q) {
+  S.V.lines = q.folds.length ? q.after : q.mid;
+  SFX.peg(q.n);
+  S.fx.push({ kind: 'land', line: q.b, k0: q.toSlot, n: q.n, t: 0, dur: 0.7 });
+  FX.dips.push({ line: q.b, t: 0, amp: 0.12, tw: false });
+  q.folds.forEach((f, i) => {
+    S.folds.push(Object.assign({ t: -i * 0.12, dur: 0.7 }, f));
+    S.fx.push({ kind: 'snap', line: f.line, k0: f.k0, n: S.st.set, t: -i * 0.12, dur: 0.6 });
+  });
+}
+// a new input finishes any flight at once (the folds keep playing on their own)
+function flushAnims() { while (S.q.length) { const q = S.q.shift(); if (!q.started) S.V.lines = q.v1; landStep(q); } S.shake = null; }
+function filledUnits() { let n = 0; for (const c in S.st.goal) n += Math.min(S.st.goal[c], S.V.baskets[c] || 0); return n; }
+function fxTick(dt) {
+  if (FX.v !== S.V) fxReset();
+  if (FX.stop > 0) { FX.stop -= dt; return; }               // hit-stop: the world holds its breath for one beat
+  S.vt += dt;
+  demoTick(dt);
+  if (S.sel !== FX.sel) {                                    // a run was just lifted: one short cue on the lines it may go to
+    FX.sel = S.sel;
+    if (S.sel >= 0 && !S.demo && S.hookOff[S.sel] == null) S.hookOff[S.sel] = S.vt;   // its free-end marker fades for good (not by the replay)
+    if (S.sel >= 0 && S.state === 'play') { FX.liftT = 0; FX.hint = { t: 0, ok: S.st.lines.map((_, b) => !RULES.whyNot(S.st, S.sel, b)) }; }
+  }
+  FX.liftT += dt;
+  if (FX.hint && (FX.hint.t += dt) > 0.6) FX.hint = null;
+  if (FX.pleased > 0) FX.pleased -= dt;
+  if (S.shake && S.shake !== FX.shk) { FX.shk = S.shake; FX.dips.push({ line: S.shake.line, t: 0, amp: 0.07, tw: true }); }
+  for (const d of FX.dips) d.t += dt;
+  FX.dips = FX.dips.filter((d) => d.t < 0.6);
+  for (const j in FX.bsq) if ((FX.bsq[j] += dt) > 0.5) delete FX.bsq[j];
+  for (const j in FX.bdone) if ((FX.bdone[j] += dt) > 0.6) delete FX.bdone[j];
+  FX.heart += dt;
+  FX.pile += dt; FX.repT += dt; FX.quake += dt;
+  S.V.lines.forEach((items, i) => {                          // rope tension: sag follows the load, eased over 260 ms (easeOutBack)
+    const n = items.length, st = FX.sag[i];
+    if (!st) { FX.sag[i] = { n, from: n, t: 1, c: n }; return; }
+    if (st.n !== n) { st.from = st.c; st.n = n; st.t = 0; }
+    st.t = Math.min(1, st.t + dt / 0.26); st.c = st.from + (n - st.from) * easeOutBack(st.t);
+  });
+  const hp = handPlan(), hk = hp ? `${S.level}:${S.tut.step}:${hp.a}>${hp.b}:${hp.lifted}:${S.moves.length}` : '';
+  if (hk !== FX.hk) { FX.hk = hk; FX.handT = hp && hp.lifted ? 0 : -0.45; } else FX.handT += dt;
+  FX.hp = hp;
+  const q = S.q[0];
+  if (q) {
+    if (!q.started) { q.started = true; S.V.lines = q.v1; SFX.fly(q.dur); }
+    q.t += dt;
+    if (q.t >= q.dur) { S.q.shift(); landStep(q); }
+  }
+  for (const f of S.folds) {
+    f.t += dt;
+    if (!f.hs && f.t >= 0.12) { f.hs = true; FX.stop = 0.06; SFX.fwump(); }
+    if (f.t >= f.dur && !f.done) {
+      f.done = true;
+      S.V.baskets[f.c] = (S.V.baskets[f.c] || 0) + 1;
+      if(!S.demo){SFX.fold(filledUnits() - 1); FX.pleased = 0.7; FX.heart = 0;}
+      const B = f.bi >= 0 ? L.baskets[f.bi] : L.spare;
+      if (!S.demo) { if (f.bi >= 0) { FX.bsq[f.bi] = 0; FX.bdone[f.bi] = 0; } else FX.pile = 0; }
+      if (B) for (let k = 0; k < 8; k++) { const a = -Math.PI * (0.08 + 0.84 * k / 7); S.fx.push({ kind: 'puff', x: B.cx + Math.cos(a) * B.w * 0.2, y: B.by - B.w * 0.74, vx: Math.cos(a) * B.w * 1.1, vy: Math.sin(a) * B.w * 0.9, r: B.w * (0.06 + 0.04 * hash(k + S.vt)), t: 0, dur: 0.35 }); }
+      if (B) for (let k = 0; k < 6; k++) S.fx.push({ kind: 'bubble', x: B.cx + rand(-0.35, 0.35) * B.w, y: B.by - B.w * 0.75, vx: rand(-14, 14), vy: rand(-70, -40), r: rand(0.04, 0.08) * B.w, ph: rand(0, 6), t: 0, dur: rand(0.7, 1.1) });
+    }
+  }
+  S.folds = S.folds.filter((f) => !f.done);
+  for (const f of S.fx) {
+    f.t += dt;
+    if (f.kind === 'bubble') { f.x += (f.vx + Math.sin(f.t * 9 + f.ph) * 20) * dt; f.y += f.vy * dt; }
+    else if (f.kind === 'puff') { f.x += f.vx * dt; f.y += f.vy * dt; f.vx *= 0.9; f.vy *= 0.9; }
+    else if (f.kind === 'petal') { f.x += f.vx * dt; f.y += f.vy * dt; f.vy += Math.sin(f.t * 3 + f.ph) * 30 * dt; f.rot += f.vr * dt; }
+  }
+  S.fx = S.fx.filter((f) => f.t < f.dur);
+  if (S.shake) { S.shake.t += dt; if (S.shake.t > 0.5) S.shake = null; }
+  if (S.state !== 'play' && !S.endShown && !S.q.length && !S.folds.length) {
+    S.endShown = true; S.endT = 0; (S.state === 'win' ? SFX.win : SFX.stuck)();
+  }
+  if (S.endShown) {
+    S.endT += dt;
+    if (!FX.endFx && S.state === 'win') {                     // petals and leaves ride the gust across the yard
+      FX.endFx = true;
+      for (let k = 0; k < 26; k++) S.fx.push({ kind: 'petal', x: rand(-0.5, 0.2) * W, y: rand(0.05, 0.75) * H, vx: rand(0.45, 0.8) * W, vy: rand(-30, 40), rot: rand(0, 6), vr: rand(-6, 6), ph: rand(0, 6), c: ['#F59DB6', '#FFF6E6', '#FFE58A', '#7CC45A'][k % 4], t: 0, dur: rand(1.6, 2.4) });
+    }
+  }
+}
+
+// ---------- Layout (CSS pixels; L.ox/oy/sc keep studio/tools/shoot.mjs taps working) ----------
+// design/art-bible.md §5. s = one peg slot (the bible's u); line pitch 1.75 s; Tilly and the baskets never overlap the lines zone.
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, dprSeen = 0;
+let L = { ox: 0, oy: 0, sc: 1, line: [], rows: [], baskets: [] };
+const BG = document.createElement('canvas'), bctx = BG.getContext('2d');
+const SKY=document.createElement('canvas'), skyctx=SKY.getContext('2d');
+function resize() {
+  // Size to the visible area: on phones CSS 100vh includes space under the browser toolbars, so the canvas is pinned to innerWidth/innerHeight in px.
+  dprSeen = window.devicePixelRatio || 1; DPR = Math.min(dprSeen, 3); W = Math.round(window.visualViewport?.width || window.innerWidth); H = Math.round(window.visualViewport?.height || window.innerHeight);
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  L.key = '';
+}
+window.addEventListener('resize', resize); window.addEventListener('orientationchange', () => setTimeout(resize, 200));
+if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+(function watchDpr() {                            // a DPR-only change (browser zoom, another screen) fires no resize: re-armed on each change
+  if (typeof window.matchMedia !== 'function') return;
+  const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`), on = () => { resize(); watchDpr(); };
+  if (!mq) return;
+  if (mq.addEventListener) mq.addEventListener('change', on, { once: true });
+  else if (mq.addListener) { const f = () => { mq.removeListener(f); on(); }; mq.addListener(f); }   // older Safari
+})();
+const dprCheck = () => { if ((window.devicePixelRatio || 1) !== dprSeen) resize(); };   // per frame: also catches a DPR change that sends no event
+resize();
+
+function lay() {
+  const D = S.cfg, key = W + 'x' + H + ':' + S.level + ':' + DPR;
+  if (L.key === key) return L;
+  const N = D.lines.length, maxCap = Math.max(...D.lines.map((l) => l.cap));
+  const tablet = W >= 600 && H > W;
+  const u = Math.min(W, H), pad = Math.max(8, u * 0.03), land = W > H * 1.2, hud = clamp(u * 0.12, 44, 56);
+  // can a fold miss every basket? (a colour the goal does not ask for, or more sets of a colour than its baskets take)
+  const cnt = {};
+  for (const l of D.lines) for (const c of (Array.isArray(l.items) ? l.items : l.items.split(''))) cnt[c] = (cnt[c] || 0) + 1;
+  let hasSpare = false; for (const c in cnt) if (Math.floor(cnt[c] / TUNING.set) > (D.goal[c] || 0)) hasSpare = true;
+  let lr, br, grassTop, T, level, rx = W, pw = 0, panel = 0, feet;
+  if (land) {
+    pw = clamp(W * 0.31, 200, 340); rx = W - pw;
+    grassTop = Math.round(H * 0.84);
+    lr = { x: pad, y: pad, w: rx - pad * 2, h: H - pad * 2 };
+    feet = H - Math.max(6, pad * 0.6);
+    level = { x: rx, y: pad, w: hud, h: hud };
+  } else {
+    panel = clamp(H * (tablet && N <= 5 ? 0.34 : H > 900 ? 0.3 : 0.26), 170, Math.max(280, H * (tablet && N <= 5 ? .36 : .3)));   // tall screens: a bigger yard for a bigger Tilly (and, via VIS-9, bigger laundry)
+    grassTop = Math.round(H - panel);
+    lr = { x: pad, y: hud + pad * 1.5, w: W - pad * 2, h: grassTop - hud - pad * 2.2 };
+    feet = H - Math.max(14, pad * 1.4);
+    level = { x: pad, y: pad, w: hud, h: hud };
+  }
+  // the slot size: the lines plus room for one full-size ✕ ghost right of the longest hook (VIS-2), capped for tablets (VIS-18)
+  const sRaw = clamp(Math.min(lr.w / (maxCap + 2.3), lr.h / (N * 1.75)), 26, Math.max(64, u * (tablet ? .13 : .1)));
+  // one person-to-laundry scale (VIS-9): a sock (1.2 s) stays between 0.45 and 0.8 of Tilly's head (0.42 Hc)
+  const hcMax = land ? Math.min(H * 0.36, 190) : Math.max(60, Math.min(H * (tablet ? .28 : H > 900 ? .22 : .2), (feet - lr.y - lr.h - 4) / 1.3, W * 0.4));   // tall screens: Tilly may use the whole yard (VIS-18)
+  const hc = land ? clamp(sRaw / 0.28, clamp(H * 0.3, 80, 150), hcMax) : Math.min(hcMax, sRaw / 0.1575);
+  const s = Math.max(26, Math.min(sRaw, 0.28 * hc));
+  const rowH = s * 1.75, gw = s * (maxCap + 1.3), gwT = s * (maxCap + 2.3);
+  const gx = lr.x + Math.max(0, (lr.w - (tablet ? gw : gwT)) / 2), gy = lr.y + Math.max(0, (lr.h - rowH * N) / 2);
+  const rows = D.lines.map((l, i) => {
+    const y = gy + i * rowH, rope = y + s * 0.25, x0 = gx + s * 0.55, xEnd = x0 + l.cap * s;
+    return { y, h: rowH, rope, x0, cap: l.cap, xEnd, ra: gx + s * 0.34, rb: xEnd + s * 0.2 };
+  });
+  if (land) {
+    T = { x: rx + hc * 0.36, y: feet, h: hc, look: [-1, -0.35] };
+    const top = pad * 2 + hud, bot = feet - hc * 1.3 - 4;
+    br = { x: rx, y: top, w: pw - pad, h: Math.max(40, bot - top) };
+  } else {
+    T = { x: pad + hc * 0.36, y: feet, h: hc, look: [0.45, -1] };
+    const bx = T.x + hc * 0.36 + pad * 0.5;
+    br = { x: bx, y: grassTop + pad, w: W - bx - pad, h: feet - grassTop - pad };
+  }
+  const hitW = land ? lr.x + lr.w + pad : W;
+  // baskets: one per goal unit (+ the spare pile's patch of grass in portrait), in the grid that makes them biggest
+  const goal = []; for (const c in D.goal) for (let k = 0; k < D.goal[c]; k++) goal.push({ c, k });
+  const nc = Math.max(1, goal.length + (hasSpare && !land ? 1 : 0));
+  let best = { bw: 0, cols: 1 };
+  for (let cols = 1; cols <= nc; cols++) {
+    const rws = Math.ceil(nc / cols), bw = Math.min(br.w / cols * 0.88, br.h / rws / 1.1, s * 1.6, 104);
+    if (bw > best.bw - 0.01) best = { bw, cols };            // ties go to more columns: a row of baskets, not a tower
+  }
+  if (!land && nc === 4) best = { bw: Math.min(br.w / 2 * 0.88, br.h / 2 / 1.1, s * 1.6, 104), cols: 2 };   // 2×2, never 3+1
+  if (!land && hasSpare && nc > 2 && nc % best.cols === 1) {   // the spare stool would sit alone on a row: one row if baskets keep ≥ 80 % size
+    const bw1 = Math.min(br.w / nc * 0.88, br.h / 1.1, s * 1.6, 104);
+    if (bw1 >= best.bw * 0.8) best = { bw: bw1, cols: nc };
+  }
+  const bw = Math.max(44, Math.min(best.bw, br.w / best.cols / 1.3)), rws = Math.ceil(nc / best.cols), cellW = Math.min(br.w / best.cols, bw * 1.3), cellH = bw * 1.1;   // a clear gap between baskets (VIS-11)
+  const cells = [];
+  for (let j = 0; j < nc; j++) {
+    const r = Math.floor(j / best.cols), inRow = Math.min(best.cols, nc - r * best.cols), col = j - r * best.cols;
+    cells.push({ cx: br.x + br.w / 2 + (col - (inRow - 1) / 2) * cellW, by: br.y + br.h - (rws - 1 - r) * cellH - 2 - (tablet ? hc * .24 : 0), row: r });
+  }
+  const baskets = goal.map((g, j) => ({ c: g.c, k: g.k, cx: cells[j].cx, by: cells[j].by, w: bw, row: cells[j].row,
+    x: cells[j].cx - bw / 2, y: cells[j].by - bw * 0.8, h: bw * 0.8 }));
+  let spare = null;
+  if (hasSpare) spare = land ? { cx: rx + T.h * 0.72 + (W - pad - rx - T.h * 0.72) / 2, by: T.y - 2, w: Math.min(bw, T.h * 0.8) }
+    : { cx: cells[nc - 1].cx, by: cells[nc - 1].by, w: bw };
+  const dev = { x: level.x + hud + pad, y: pad, w: hud * 1.3, h: hud }, restart = { x: W - pad - hud, y: pad, w: hud, h: hud };
+  const gapL = dev.x + dev.w, gapR = restart.x;
+  const sun = { x: (gapL + gapR) / 2, y: pad + hud * 0.3, r: clamp((gapR - gapL) * 0.32, 22, u * 0.11) };
+  L = { ox: 0, oy: 0, sc: 1, key, u, pad, land, hud, s, rowH, gx, gy, gw, lr, br, rx, grassTop, rows, baskets, spare, T, sun,
+    line: rows.map((R) => ({ x: 0, y: R.y, w: hitW, h: R.h })),
+    restart, level, dev, next: { x: 0, y: 0, w: W, h: H } };
+  buildSprites(); drawBG(); toBitmaps();
+  return L;
+}
+const hit = (R, x, y) => R && x >= R.x && x <= R.x + R.w && y >= R.y && y <= R.y + R.h;
+const lineAt = (x, y) => L.line.findIndex((R) => hit(R, x, y));
+const slotX = (i, k) => L.rows[i].x0 + (k + 0.5) * L.s;
+// the rope hangs in a parabola whose sag grows with its load (art pass 2 P1.1); landings and twangs add to it
+const ROPE = [];
+function sagOf(i) { const st = FX.sag[i], n = st ? st.c : (S.V && S.V.lines[i] ? S.V.lines[i].length : 0); return L.s * (0.04 + 0.012 * Math.max(0, n)); }
+function ropeY(i, x) { const R = L.rows[i], t = clamp((x - R.ra) / (R.rb - R.ra), 0, 1); return R.rope + 4 * t * (1 - t) * (sagOf(i) + (ROPE[i] || 0)); }
+const windAt = (x, t) => 0.6 * Math.sin(0.7 * t + x * 0.004) + 0.4 * Math.sin(1.9 * t + x * 0.011);   // one gust field: neighbours sway together
+// where each item of line a's lifted run is drawn now (raised 0.45 s, or following the finger)
+function liftedPositions(a) {
+  lay();
+  const items = S.V.lines[a], n = RULES.endRun({ items }).n, out = [];
+  for (let k = 0; k < n; k++) {
+    const slot = items.length - n + k, x = slotX(a, slot);
+    if (S.drag && S.drag.on && S.drag.line === a) out.push({ x: S.drag.x + (k - (n - 1) / 2) * L.s * 0.9, y: S.drag.y - L.s * 0.6 });
+    else {                                                    // raised 0.45 s, but never into the hem hanging above (VIS-3)
+      let rise = L.s * 0.45; const up = a > 0 ? S.V.lines[a - 1] : null;
+      if (up && slot < up.length) rise = clamp(ropeY(a, x) - (ropeY(a - 1, x) + GH[up[slot]] * L.s) - L.s * 0.12, L.s * 0.15, L.s * 0.45);
+      out.push({ x, y: ropeY(a, x) - rise });
+    }
+  }
+  return out;
+}
+
+// ---------- Sprites (garments, pegs, folded forms, baskets: painted once per layout, blitted every frame) ----------
+const SPR = { g: {}, gv: {}, halo: {}, hv: {}, sh: {}, ghost: {}, fold: {}, peg: {}, bk: {}, hand: [] };
+// every sprite lives in ONE atlas canvas (blitting from dozens of small canvases is slow on GPU-rastered canvases)
+const ATLAS = document.createElement('canvas');
+let SPECS = [], ATLAS_IMG = ATLAS, BG_IMG = BG, SKY_IMG = SKY, FAR_IMG = { width: 0, height: 0 }, bmpGen = 0;
+// blit from immutable ImageBitmaps once they exist (a canvas source may be snapshotted on every drawImage)
+function toBitmaps() {
+  const gen = ++bmpGen; ATLAS_IMG = ATLAS; BG_IMG = BG; SKY_IMG=SKY; FAR_IMG = FAR;
+  if (typeof createImageBitmap !== 'function') return;
+  createImageBitmap(FAR).then((b) => { if (gen === bmpGen) FAR_IMG = b; else b.close(); }).catch(() => {});
+  createImageBitmap(ATLAS).then((b) => { if (gen === bmpGen) ATLAS_IMG = b; else b.close(); }).catch(() => {});
+  createImageBitmap(SKY).then((b)=>{if(gen===bmpGen)SKY_IMG=b;else b.close();}).catch(()=>{});
+  createImageBitmap(BG).then((b) => { if (gen === bmpGen) BG_IMG = b; else b.close(); }).catch(() => {});
+}
+function makeSpr(w, h, ox, oy, k, fn) {                    // a box of w × h units (1 unit = k CSS px), origin at (ox, oy)
+  const sp = { pw: Math.max(1, Math.ceil(w * k * DPR)), ph: Math.max(1, Math.ceil(h * k * DPR)), k, uox: ox, uoy: oy, fn,
+    ox: ox * k, oy: oy * k, sx: 0, sy: 0, w: 0, h: 0 };
+  sp.w = sp.pw / DPR; sp.h = sp.ph / DPR; SPECS.push(sp);
+  return sp;
+}
+function packAtlas() {                                     // shelf-pack the queued sprites, then paint each into its cell
+  const maxW = 2048; let x = 0, y = 0, rowH = 0;
+  for (const sp of SPECS) { if (x + sp.pw + 2 > maxW) { x = 0; y += rowH; rowH = 0; } sp.sx = x + 1; sp.sy = y + 1; x += sp.pw + 2; rowH = Math.max(rowH, sp.ph + 2); }
+  ATLAS.width = maxW; ATLAS.height = Math.max(1, y + rowH);
+  const g = ATLAS.getContext('2d');
+  for (const sp of SPECS) {
+    g.save(); g.beginPath(); g.rect(sp.sx, sp.sy, sp.pw, sp.ph); g.clip();
+    g.setTransform(sp.k * DPR, 0, 0, sp.k * DPR, sp.sx + sp.uox * sp.k * DPR, sp.sy + sp.uoy * sp.k * DPR); g.lineJoin = 'round'; g.lineCap = 'round';
+    sp.fn(g); g.restore();
+  }
+  SPECS = [];
+}
+function drawSpr(sp, x, y, rot = 0, sx = 1, sy = 1, alpha = 1) {
+  const ga = ctx.globalAlpha;
+  if (alpha < 1) ctx.globalAlpha = ga * Math.max(0, alpha);
+  if (!rot && sx === 1 && sy === 1) ctx.drawImage(ATLAS_IMG, sp.sx, sp.sy, sp.pw, sp.ph, x - sp.ox, y - sp.oy, sp.w, sp.h);
+  else { ctx.save(); ctx.translate(x, y); if (rot) ctx.rotate(rot); ctx.scale(sx, sy); ctx.drawImage(ATLAS_IMG, sp.sx, sp.sy, sp.pw, sp.ph, -sp.ox, -sp.oy, sp.w, sp.h); ctx.restore(); }
+  if (alpha < 1) ctx.globalAlpha = ga;
+}
+function rr(g, x, y, w, h, r) { g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+function rrect(x, y, w, h, r) { ctx.beginPath(); rr(ctx, x, y, w, h, r); }
+
+// garment outlines in slot units: origin = the peg on the rope, the garment hangs down (bible §2). Callers beginPath().
+const GPATH = {
+  R(g) {                                                     // sock: cuff, leg, foot pointing right (toward the free end)
+    g.moveTo(-0.18, 0); g.lineTo(0.18, 0); g.lineTo(0.18, 0.16); g.lineTo(0.16, 0.18); g.lineTo(0.16, 0.79);
+    g.quadraticCurveTo(0.16, 0.85, 0.24, 0.85); g.arcTo(0.42, 0.85, 0.42, 1.03, 0.175); g.arcTo(0.42, 1.2, 0.24, 1.2, 0.175);
+    g.lineTo(-0.02, 1.2); g.arcTo(-0.16, 1.2, -0.16, 1.05, 0.14); g.lineTo(-0.16, 0.18); g.lineTo(-0.18, 0.16); g.closePath();
+  },
+  B(g) {                                                     // shirt: a T with short sleeves
+    g.moveTo(-0.13, 0); g.quadraticCurveTo(0, 0.13, 0.13, 0); g.lineTo(0.3, 0.03); g.quadraticCurveTo(0.38, 0.06, 0.43, 0.2);
+    g.lineTo(0.35, 0.38); g.lineTo(0.29, 0.34); g.lineTo(0.29, 0.98); g.quadraticCurveTo(0, 1.04, -0.29, 0.98); g.lineTo(-0.29, 0.34);
+    g.lineTo(-0.35, 0.38); g.lineTo(-0.43, 0.2); g.quadraticCurveTo(-0.38, 0.06, -0.3, 0.03); g.closePath();
+  },
+  Y(g) {                                                     // dress: straps, bodice, flared skirt with a scalloped hem
+    g.moveTo(-0.15, 0); g.lineTo(-0.09, 0); g.lineTo(-0.09, 0.12); g.quadraticCurveTo(0, 0.2, 0.09, 0.12); g.lineTo(0.09, 0);
+    g.lineTo(0.15, 0); g.lineTo(0.17, 0.16); g.lineTo(0.17, 0.55); g.lineTo(0.43, 1.37);
+    for (let k = 0; k < 4; k++) { const xa = 0.43 - k * 0.215, xb = xa - 0.215; g.quadraticCurveTo((xa + xb) / 2, 1.53, xb, 1.37); }
+    g.lineTo(-0.17, 0.55); g.lineTo(-0.17, 0.16); g.closePath();
+  },
+  G(g) { rr(g, -0.4, 0, 0.8, 1.1, 0.05); },                  // towel
+  P(g) {                                                     // trousers: waistband and two legs
+    g.moveTo(-0.33, 0); g.lineTo(0.33, 0); g.lineTo(0.33, 0.14); g.lineTo(0.35, 1.35); g.lineTo(0.03, 1.35); g.lineTo(0, 0.45);
+    g.lineTo(-0.03, 1.35); g.lineTo(-0.35, 1.35); g.lineTo(-0.33, 0.14); g.closePath();
+  },
+  Odome(g) { g.moveTo(-0.22, 0.47); g.bezierCurveTo(-0.23, 0.12, 0.23, 0.12, 0.22, 0.47); g.closePath(); },
+  Obrim(g) { g.moveTo(0.43, 0.48); g.ellipse(0, 0.48, 0.43, 0.085, 0, 0, Math.PI * 2); },
+};
+// the painted garment, origin = the peg on the rope, in slot units (the hanging sprite; also the basket tag's mini garment)
+function paintGarment(g, c) { LL_ART.garment(g, c); }
+const garmentPath = (g, c) => { if (c === 'O') { GPATH.Obrim(g); GPATH.Odome(g); } else GPATH[c](g); };
+// folded form: the painted bundle, centred on the origin, then the code tag stamp (ART-BRIEF §5)
+function paintFolded(g, c, lw, stamp = true) {
+  LL_ART.folded(g, c);
+  if(!stamp)return;
+  // VIS-15: a cream tag at the front with the garment's silhouette in ink, so a fold names its kind without colour
+  g.beginPath(); rr(g, -0.12, -0.135, 0.24, 0.27, 0.04); g.fillStyle = CREAM; g.fill(); g.lineWidth = lw * 0.8; g.strokeStyle = OUT; g.stroke();
+  const gs = 0.21 / Math.max(GH[c], 1.0) * (c === 'O' ? 1.3 : 1), oy = c === 'O' ? -0.095 : -0.115;   // the hat (short) is centred and slightly enlarged
+  g.save(); g.translate(0, oy); g.scale(gs, gs); g.beginPath(); garmentPath(g, c); g.fillStyle = INKC; g.fill(); g.restore();
+}
+// a clothes peg, painted (state: 0 closed, 1 holding, 2 open)
+function paintPeg(g, state) { LL_ART.peg(g, state); }
+// a wicker basket in basket-width units, origin at the bottom centre; full = a heap of folded laundry + one item draped over the rim
+function paintBasket(g, c, full, lw) {
+  const ao = g.createRadialGradient(0, 0, 0, 0, 0, 0.55);   // ambient occlusion on the lawn (baked: zero per-frame cost)
+  ao.addColorStop(0, 'rgba(43,35,64,.32)'); ao.addColorStop(1, 'rgba(43,35,64,0)');
+  g.save(); g.scale(1, 0.2); g.beginPath(); g.arc(0, 0, 0.55, 0, 7); g.fillStyle = ao; g.fill(); g.restore();
+  g.beginPath(); g.ellipse(0, 0, 0.38, 0.03, 0, 0, 7); g.fillStyle = 'rgba(43,35,64,.35)'; g.fill();
+  if (full) for (const [x, y, r] of [[-0.17, -0.72, -0.08], [0.17, -0.73, 0.07], [0, -0.84, 0.02]]) { g.save(); g.translate(x, y); g.rotate(r); g.scale(0.78, 0.78); paintFolded(g, c, lw / 0.78, false); g.restore(); }   // the heap
+  LL_ART.basket(g,COL[c]);
+  if (full) {                                                // one folded item draped over the front-left rim
+    g.save(); g.translate(-0.33, -0.6); g.rotate(0.52); g.scale(0.62, 0.62); paintFolded(g, c, lw / 0.62); g.restore();
+  }
+  LL_ART.sprite(g,'basket_tag',-.18,-.5,.36,.38);
+  const gs = 0.3 / GH[c];
+  g.save(); g.translate(0, -0.465); g.scale(gs, gs); paintGarment(g, c); g.restore();
+  if(full)LL_ART.bow(g,COL[c]);
+}
+// Tilly's mitten (tutorial pointer), painted; fingertip at the origin
+function paintHand(g, pressed) { LL_ART.sprite(g, pressed ? 'ui_hand_pressed' : 'ui_hand', -0.39, -0.02, 0.70, 0.90); }
+function buildSprites() {
+  LL_ART.reset();
+  const s = L.s, lw = clamp(s * 0.05, 1.6, 3) / s, m = 10 / s;
+  for (const c in COL) {
+    // the pack paints one variant per kind, so the three varOf() slots share one sprite
+    const gv = makeSpr(1.3, 1.85, 0.65, 0.15, s, (g) => paintGarment(g, c));
+    const hv = makeSpr(1.3 + 2 * m, 1.85 + 2 * m, 0.65 + m, 0.15 + m, s, (g) => {   // lifted: a sunny glow edge (picked up into the sun)
+      for(let k=0;k<12;k++){const a=k*Math.PI/6;g.save();g.translate(Math.cos(a)*4/s,Math.sin(a)*4/s);LL_ART.silhouette(g,c,'#ffffff');g.restore();}paintGarment(g,c);
+    });
+    SPR.gv[c] = [gv, gv, gv]; SPR.hv[c] = [hv, hv, hv];
+    SPR.g[c] = SPR.gv[c][0]; SPR.halo[c] = SPR.hv[c][0];
+    SPR.sh[c] = makeSpr(1.3 + 2 * m, 1.85 + 2 * m, 0.65 + m, 0.15 + m, s, (g) => {          // soft shadow of the silhouette
+      g.filter = `blur(${(2 * DPR).toFixed(1)}px)`; g.globalAlpha = .14; LL_ART.silhouette(g,c,INKC);
+    });
+    SPR.ghost[c] = makeSpr(1.3 + m, 1.85 + m, 0.65 + m / 2, 0.15 + m / 2, s, (g) => {        // desaturated, see-through, dashed outline
+      g.save(); g.globalAlpha = 0.6; paintGarment(g, c); g.globalCompositeOperation = 'source-atop'; g.globalAlpha = 1;
+      g.fillStyle = 'rgba(200,205,215,.3)'; g.fillRect(-1, -1, 3, 3); g.restore();   // faded, but the hue still reads (the lesson is often a colour)
+
+    });
+    SPR.fold[c] = makeSpr(0.8, 0.44, 0.4, 0.22, s, (g) => paintFolded(g, c, lw));
+  }
+  for (const st of [0, 1, 2]) SPR.peg[st] = makeSpr(0.5, 0.42, 0.25, 0.14, s, (g) => paintPeg(g, st));
+  for (const pr of [0, 1]) SPR.hand[pr] = makeSpr(1.1, 1.05, 0.45, 0.12, s, (g) => paintHand(g, pr));
+  SPR.bk = {};
+  const bw = L.baskets.length ? L.baskets[0].w : 60, blw = clamp(bw * 0.03, 1.6, 2.6) / bw;
+  for (const B of L.baskets) for (const full of [0, 1]) {
+    const k = B.c + full;
+    if (!SPR.bk[k]) SPR.bk[k] = makeSpr(1.3, 1.2, 0.65, 0.98, bw, (g) => paintBasket(g, B.c, full, blw));
+  }
+  packAtlas();
+}
+
+// ---------- Scene ----------
+const hash = (k) => { const x = Math.sin(k * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
+const FAR = document.createElement('canvas'), fctx = FAR.getContext('2d');   // the far cloud band (2 W wide, scrolls at 2 px/s)
+function drawBG() {
+  const g = bctx, s = L.s, u = L.u, gt = L.grassTop;
+  BG.width = Math.max(1, Math.round(W * DPR)); BG.height = Math.max(1, Math.round(H * DPR));
+  g.setTransform(DPR, 0, 0, DPR, 0, 0); g.lineJoin = 'round'; g.lineCap = 'round';
+  // 1. sky: three stops down to the horizon, the sun, two faint god-rays fanning down-left (painted sun, live gradient and god-rays)
+  const sky = g.createLinearGradient(0, 0, 0, gt);
+  sky.addColorStop(0, '#7CC4F8'); sky.addColorStop(0.55, '#BFE6FF'); sky.addColorStop(1, '#E9F7FF');
+  g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  const S0 = L.sun, far = Math.hypot(W, H) * 1.2;
+  g.fillStyle = 'rgba(255,246,200,.18)';
+  for (const ang of [2.18, 2.18 + 0.314]) { g.beginPath(); g.moveTo(S0.x, S0.y); g.lineTo(S0.x + Math.cos(ang - 0.035) * far, S0.y + Math.sin(ang - 0.035) * far); g.lineTo(S0.x + Math.cos(ang + 0.035) * far, S0.y + Math.sin(ang + 0.035) * far); g.closePath(); g.fill(); }
+  const glow = g.createRadialGradient(S0.x, S0.y, S0.r * 0.6, S0.x, S0.y, S0.r * 2.4);
+  glow.addColorStop(0, 'rgba(255,246,200,.75)'); glow.addColorStop(1, 'rgba(255,246,200,0)');
+  g.fillStyle = glow; g.fillRect(S0.x - S0.r * 2.5, 0, S0.r * 5, S0.y + S0.r * 2.5);
+  LL_ART.sprite(g,'sun_disc',S0.x-S0.r,S0.y-S0.r,S0.r*2,S0.r*2);
+  SKY.width=BG.width;SKY.height=BG.height;skyctx.drawImage(BG,0,0);g.clearRect(0,0,W,H);
+  // 2. the far cloud band (painted, blitted twice per frame)
+  const cloudColumns=Math.ceil(W*2/(u*1.2));
+  const fw = Math.max(2, Math.round(cloudColumns*u*1.2)), fh = Math.max(2, Math.round(gt * 0.7));
+  FAR.width = Math.round(fw * 0.5); FAR.height = Math.round(fh * 0.5); fctx.setTransform(0.5, 0, 0, 0.5, 0, 0);   // soft clouds: half resolution is enough
+  fctx.globalAlpha=.35;const cloud=LL_ART.images.cloud_far;if(cloud){const cw=FAR.width*2/cloudColumns,ch=cw*cloud.height/cloud.width;for(let x=0;x<FAR.width*2-.01;x+=cw)fctx.drawImage(cloud,x,fh*.12,cw,ch);}fctx.globalAlpha=1;
+  // 3. Painted cottage kit, in the landscape side panel.
+  if(L.land){
+    const hx=L.rx,hy=L.grassTop*.36,hw=W-hx,hh=L.grassTop-hy;
+    LL_ART.tile(g,'house_wall_tile',hx,hy,hw,hh,'y');
+    LL_ART.tile(g,'house_eave_tile',hx-u*.02,hy-u*.035,hw+u*.02,u*.055,'x');
+    LL_ART.sprite(g,'house_window',hx+hw*.28,hy+u*.07,hw*.55,hh*.70);
+    LL_ART.tile(g,'house_gutter',hx+u*.02,hy+u*.02,u*.025,hh-u*.02,'y');
+  }
+  // 4. the painted hedge-and-fence strip and lawn (and, in portrait, the porch)
+  LL_ART.yard(g, L, W, H);
+  if(!L.land&&L.baskets.length){
+    const x0=L.T.x+L.T.h*.30,x1=Math.min(...L.baskets.map(B=>B.x))-u*.035;
+    const count=Math.min(3,Math.floor((x1-x0)/(u*.08)));for(let k=0;k<count;k++){const e=(k+.5)/count,x=lerp(x0,x1,e),y=L.T.y-u*.035-Math.sin(Math.PI*e)*u*.025;LL_ART.sprite(g,k%2?'decor_stone_b':'decor_stone_a',x-u*.035,y-u*.015,u*.07,u*.03);}
+  }
+  // Landscape: painted boards and legs support every basket.
+  if (L.land && L.baskets.length) {
+    const rowsY = [...new Set(L.baskets.map((B) => Math.round(B.by)))], topY = Math.min(...rowsY);
+    const x0 = Math.min(...L.baskets.map((B) => B.x)) - 8, x1 = Math.max(...L.baskets.map((B) => B.x + B.w)) + 8;
+    for(const lx of [x0+6,x1-14])LL_ART.tile(g,'stand_leg',lx,topY,u*.025,L.grassTop+(H-L.grassTop)*.3-topY,'y');
+    for(const y of rowsY)LL_ART.plank(g,x0,y,x1-x0,u*.025);
+  }
+  // the tall shared pole: its ground shadow (code), the painted pole, cap and one cleat per line
+  const px = L.gx + s * 0.02, pw = s * 0.32;
+  const top = L.land ? Math.max(2 + pw * 0.62, L.rows[0].rope - s * 0.35) : Math.max(L.pad + L.hud + 4 + pw * 0.62, L.rows[0].rope - s * 0.5);   // the cap is always whole (VIS-13)
+  const bot = Math.min(H + 2, Math.max(L.land ? L.grassTop + s * 0.35 : L.grassTop + Math.min(s * 0.15, H * 0.008), L.rows[L.rows.length - 1].rope + s * 1.5));
+  const pao = g.createRadialGradient(px + pw / 2, bot, 0, px + pw / 2, bot, pw * 1.6);
+  pao.addColorStop(0, 'rgba(43,35,64,.3)'); pao.addColorStop(1, 'rgba(43,35,64,0)');
+  g.save(); g.translate(0, bot); g.scale(1, 0.22); g.beginPath(); g.arc(px + pw / 2, 0, pw * 1.6, 0, 7); g.fillStyle = pao; g.fill(); g.restore();
+  LL_ART.pole(g, px, pw, top, bot);                          // painted pole and cap
+  for (const R of L.rows) LL_ART.sprite(g, 'cleat', px - s * 0.10, R.rope - s * 0.08, pw + s * 0.20, s * 0.16);   // one painted cleat per line
+}
+const GS = document.createElement('canvas'), gsctx = GS.getContext('2d'); let gsKey = '';
+function groundShadows() {                                   // each hanging item throws a soft ellipse onto the lawn (rebuilt on change only)
+  const gt = L.grassTop, bandH = Math.max(1, H - gt), key = L.key + '|' + S.V.lines.map((l) => l.length).join(',');
+  if (key !== gsKey) {
+    gsKey = key; GS.width = Math.max(1, Math.round(W * DPR)); GS.height = Math.max(1, Math.round(bandH * DPR));
+    const g = gsctx; g.setTransform(DPR, 0, 0, DPR, 0, -gt * DPR); g.fillStyle = 'rgba(43,35,64,.10)';
+    const s = L.s, y = gt + 0.18 * bandH;
+    L.rows.forEach((R, i) => {
+      if (gt - (R.rope + s * 1.5) > 0.5 * L.rowH) return;   // only lines hanging close to (or over) the lawn cast onto it (VIS-12)
+      for (let k = 0; k < S.V.lines[i].length; k++) { g.beginPath(); g.ellipse(slotX(i, k) - s * 0.25, y, s * 0.34, s * 0.06, 0, 0, 7); g.fill(); }
+    });
+  }
+  ctx.drawImage(GS, 0, gt, W, bandH);
+}
+function drawSkyLive() {
+  const u = L.u, t = S.vt;
+  if (!FX.clouds) FX.clouds = [0, 1, 2].map((k) => ({ x: rand(0, 1), y: [0.14, 0.34, 0.55][k], r: rand(0.05, 0.075) }));
+  const skyH = L.land ? L.grassTop * 0.9 : L.grassTop * 0.75, span = W + u * 0.4;
+  if (FAR_IMG.width > 2) { const fw = FAR_IMG.width*2, ox = -((t * 2) % fw); ctx.drawImage(FAR_IMG, ox, 0, fw, FAR_IMG.height / FAR_IMG.width * fw); ctx.drawImage(FAR_IMG, ox + fw, 0, fw, FAR_IMG.height / FAR_IMG.width * fw); }
+  for (const c of FX.clouds) { const x = ((c.x * span + t * 4) % span) - u * 0.2; LL_ART.sprite(ctx, 'ui_cloud', x - c.r * u * 1.7, c.y * skyH - c.r * u * 0.6, c.r * u * 3.4, c.r * u * 1.2); }   // painted clouds
+  if (S.endShown && S.state === 'win') {                    // the sun comes out: rays turn
+    const S0 = L.sun, e = Math.min(1, S.endT / 0.5);
+    ctx.save();ctx.globalAlpha=e;ctx.translate(S0.x,S0.y);ctx.rotate(S.endT*.8);LL_ART.sprite(ctx,'sun_rays',-S0.r*1.8,-S0.r*1.8,S0.r*3.6,S0.r*3.6);ctx.restore();
+  }
+  if(stormE()>0){ctx.save();ctx.globalAlpha=.5*stormE();LL_ART.tile(ctx,'fx_overcast',0,L.u*.12,W,L.u*.18,'x');ctx.restore();}
+  if (stormE() > 0) ctx.fillStyle = `rgba(150,158,176,${0.22 * stormE()})`, ctx.fillRect(0, 0, W, H);   // the dead end: a soft, even overcast behind the lines
+}
+
+// ---------- Tilly Pegg, the washer (bible §4). Unit = her height Hc, origin at her feet. ----------
+function legalCount() { const k = S.level + ':' + S.moves.length; if (FX.lk !== k) { FX.lk = k; FX.lc = RULES.legalMoves(S.st).length; } return FX.lc; }
+function tillyPose() {
+  if (S.endShown) return S.state === 'win' ? 'cheer' : S.endT < 1.2 ? 'shrug' : 'idle';   // a dead end: a calm small shrug (never sad, worried or rained on)
+  if (FX.pleased > 0) return 'pleased';
+  return 'idle';                                             // no hint of a coming dead end, no reaction to a repeated position
+}
+function poseOf(name, t, look) {
+  const P = { hop: 0, sy: 1, hands: [[-0.155, -0.27, 0.05], [0.155, -0.27, 0.05]], eyes: 'open', look: [0, 0], bIn: 0, bOut: 0,
+    gestureTilt:0, shrug: 0, mouth: 'smile', sweat: false, cloud: false, peg: false, flutter: 0, dots: false };
+  if (name === 'idle') P.sy = 1 + 0.011 * Math.sin(t * Math.PI * 2 / 2.4);
+  else if (name === 'pleased') {
+    P.hop = 0.05 * Math.max(0, Math.sin(Math.PI * Math.min(1, t / 0.35)));
+    P.hands = [[-.155, -.27, .05], [.155, -.27, .05]]; P.eyes = 'happy'; P.bIn = 0.012; P.bOut = 0.012; P.mouth = 'D'; P.peg = false;
+  } else if (name === 'worried') {
+    P.sy = 1 + 0.006 * Math.sin(t * Math.PI * 2 / 1.6);
+    P.hands = [[-0.155, -0.27, 0.05], [0.175, -0.6, 0.16]]; P.look = look; P.bIn = 0.016; P.bOut = -0.01; P.mouth = 'wavy'; P.sweat = true; P.peg = false;
+  } else if (name === 'scratch') {
+    P.sy = 1 + 0.006 * Math.sin(t * Math.PI * 2 / 1.6);
+    P.hands = [[-0.155, -0.27, 0.05], [.25 + .008 * Math.sin(t * 16), -.64, 0.2]]; P.look = [0.35, -1]; P.bIn = 0.01; P.bOut = -0.006; P.mouth = 'wavy'; P.peg = false; P.dots = true;
+  } else if (name === 'cheer') {
+    P.hop = t < 0.9 ? 0.12 * Math.abs(Math.sin(Math.PI * t / 0.45)) : 0.015 * Math.abs(Math.sin(t * 5));
+    P.hands = [[-.25, -.62, -.06], [.25, -.62, -.06]]; P.eyes = 'happy'; P.bIn = 0.018; P.bOut = 0.018; P.mouth = 'open'; P.peg = false;
+    P.flutter = Math.sin(t * 18) * 0.35;
+  } else if (name === 'shrug') {                           // calm: hands a little out, palms up, a small neutral smile
+    const e = Math.min(1, t / 0.4);
+    P.hands = [[-0.17 - 0.07 * e, -0.27 - 0.06 * e, 0.06], [0.17 + 0.07 * e, -0.27 - 0.06 * e, 0.06]]; P.look = [0, 0.2]; P.peg = false;
+  } else if (name === 'sad') {
+    P.sy = 0.96; P.hands = [[-0.12, -0.26, 0.03], [0.12, -0.26, 0.03]]; P.eyes = 'half'; P.look = [0, 1]; P.bIn = 0.014; P.bOut = -0.014; P.mouth = 'frown'; P.cloud = true; P.peg = false;
+  }
+  const breath=Math.sin(t*2*Math.PI/2.8);
+  const rest=[82+breath*.6,4+breath*.5,0];
+  P.arms=[rest.slice(),rest.slice()];
+  if(name==='pleased')P.arms=[[68,-60,.15],[68,-60,.15]];
+  else if(name==='cheer'){                                // VIS-20: both open hands up and out, asymmetric, waving ±10° out of phase, clear of the hair
+    const settle=1-Math.exp(-t*5),w=t*2*Math.PI/.8,a=Math.sin(w)*settle,b=Math.sin(w+1.9)*settle;
+    const lead=30*Math.sin(Math.PI*Math.min(1,t/.55));       // the elbows bend first on the way up (no straight-arm T on the rise)
+    P.arms=[[-24+3*a,46+10*a+lead,1],[-12+3*b,40+10*b+lead,1]];
+    P.hop=t<.65?.075*Math.sin(Math.PI*t/.65):.006*Math.sin(t*3.2);
+  }else if(name==='shrug'){                                // VIS-20: bent elbows, open palms out at hip height, shoulders up a little; calm, never sad
+    const e=Math.min(1,t/.35),k=e*e*(3-2*e);
+    P.shrug=k;P.arms=[[72-2*k,46,1],[72-2*k,46,1]];
+  }
+  else if(name==='worried')P.arms[1]=[30,100,1];
+  else if(name==='scratch')P.arms[1]=[15,90+Math.sin(t*8)*3,1];
+  else if(name==='sad')P.arms=[[88,2,0],[88,2,0]];
+  return P;
+}
+// Joint angles and body motion ease over 360–480 ms; expression shapes switch at the midpoint.
+function blendPose(A, B, k) {
+  if (!A || k >= 1) return B;
+  const P = Object.assign({}, k < 0.5 ? A : B), l = (a, b) => a + (b - a) * k;
+  for (const f of ['hop', 'sy', 'bIn', 'bOut', 'flutter', 'gestureTilt', 'shrug']) P[f] = l(A[f], B[f]);
+  P.look = [l(A.look[0], B.look[0]), l(A.look[1], B.look[1])];
+  P.arms = B.arms.map((h,i)=>h.map((v,j)=>l(A.arms[i][j],v)));
+  P.hands = B.hands.map((h, i) => h.map((v, j) => l(A.hands[i][j], v)));
+  return P;
+}
+function blinkAmt(dt) { return dt < 0 ? 0 : dt < 0.05 ? dt / 0.05 : dt < 0.08 ? 1 : dt < 0.15 ? 1 - (dt - 0.08) / 0.07 : 0; }
+function drawTilly(x, y, hc, P, t, blink) { LL_ART.tilly(ctx, x, y, hc, P, t, blink); }   // the painted cutout rig
+// what Tilly looks at: the lifted run, a run or fold in flight, else her default (the lines)
+function tillyGaze() {
+  if (S.sel >= 0 && S.V.lines[S.sel] && S.V.lines[S.sel].length) { const x = slotX(S.sel, S.V.lines[S.sel].length - 1); return { x, y: ropeY(S.sel, x) }; }
+  const q = S.q[0]; if (q && q.started) return { x: slotX(q.b, q.toSlot), y: L.rows[q.b].rope };
+  const f = S.folds[0]; if (f) { const B = f.bi >= 0 ? L.baskets[f.bi] : null; return f.t > 0.4 && B ? { x: B.cx, y: B.by - B.w * 0.7 } : { x: slotX(f.line, f.k0 + 1), y: L.rows[f.line].rope + L.s }; }
+  return null;
+}
+// Idle wave (VIS-20), right arm keys [time s, [upper-arm angle, elbow bend, open palm]]: out to the side with the elbow bending
+// on the way up, three 0.45 s waves of the forearm (bend 28↔48) in an eased envelope, then the elbow drops first and the
+// forearm follows down. A key equal to its neighbour is a hold (zero velocity); the others pass through smoothly (cubic Hermite).
+const WAVE = { dur: 3, wave0: .7, wave1: 2.05, period: .45, amp: 10,
+  keys: [[0, [82, 4, 0]], [.32, [42, 82, .9]], [.7, [-25, 38, 1]], [2.05, [-25, 38, 1]], [2.4, [40, 95, 1]], [2.7, [70, 40, .6]], [3, [82, 4, 0]]] };
+function waveArm(gt) {
+  const K = WAVE.keys, n = K.length, same = (a, b) => a[1].every((v, i) => v === b[1][i]);
+  const tan = (j) => K[j][1].map((v, c) => j === 0 || j === n - 1 || same(K[j], K[j - 1]) || same(K[j], K[j + 1]) ? 0 : (K[j + 1][1][c] - K[j - 1][1][c]) / (K[j + 1][0] - K[j - 1][0]));
+  let j = 0; while (j < n - 2 && gt > K[j + 1][0]) j++;
+  const h = K[j + 1][0] - K[j][0], u = clamp((gt - K[j][0]) / h, 0, 1), u2 = u * u, u3 = u2 * u, ma = tan(j), mb = tan(j + 1);
+  const A = K[j][1].map((v, c) => (2 * u3 - 3 * u2 + 1) * v + (u3 - 2 * u2 + u) * h * ma[c] + (3 * u2 - 2 * u3) * K[j + 1][1][c] + (u3 - u2) * h * mb[c]);
+  if (gt > WAVE.wave0 && gt < WAVE.wave1) {                 // the wave: forearm only, ramped in and out over 0.15 s
+    const sm = (x) => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+    A[1] += WAVE.amp * sm((gt - WAVE.wave0) / .15) * sm((WAVE.wave1 - gt) / .15) * Math.sin((gt - WAVE.wave0) * 2 * Math.PI / WAVE.period);
+  }
+  A[2] = clamp(A[2], 0, 1); return A;
+}
+function tillyFrame() {                                     // pose blend + gaze + gestures + reactions, then draw
+  const T = L.T, pose = tillyPose(), now = S.vt;
+  if (pose !== FX.pose) { FX.poseFrom = FX.lastP || null; FX.pose = pose; FX.poseAt = now; }
+  const pt = pose === 'cheer' || pose === 'shrug' ? S.endT : now - FX.poseAt;
+  let P = poseOf(pose, pose === 'idle' ? now : pt, T.look);
+  // idle gestures: every 6–9 s, only when nothing is lifted or moving and the player has not touched for 1.5 s
+  const quiet = pose === 'idle' && S.sel < 0 && !S.q.length && !S.folds.length && now - (FX.inputAt || -9) > 1.5 && S.state === 'play' && !S.demo;
+  if (!quiet) { if (FX.gestNext == null || FX.gestNext < now + 2) FX.gestNext = now + rand(6, 9); }
+  else if (!FX.gest && now >= (FX.gestNext || 6)) FX.gest = { kind: 0, t0: now };   // the one idle gesture: a wave (VIS-16, VIS-20)
+  if(FX.gest&&!quiet&&FX.gest.cancelAt==null){FX.gest.cancelAt=now;FX.gest.cancelFrom=(FX.lastP||P).arms[1].slice();}
+  if (FX.gest&&FX.gest.cancelAt==null) {
+    const gt=now-FX.gest.t0;
+    if(gt>WAVE.dur){FX.gest=null;FX.gestNext=now+rand(7,11);}
+    else{P.arms[1]=waveArm(gt);P.gestureTilt=(82-P.arms[1][0])/82*.035;}
+  }
+  const duration=pose==='cheer'?.48:pose==='shrug'?.44:.36,k=clamp((now-FX.poseAt)/duration,0,1);
+  P=blendPose(FX.poseFrom,P,k*k*k*(k*(k*6-15)+10));
+  if(FX.gest?.cancelAt!=null){                              // input mid-wave: the wave's own elbow-first descent, sped up to 0.45 s, into the next pose
+    const ct=now-FX.gest.cancelAt,e=clamp(ct/.45,0,1),q=e*e*e*(e*(e*6-15)+10),from=FX.gest.cancelFrom,to=P.arms[1];
+    const up=WAVE.keys[2][1],rest=WAVE.keys[0][1],down=waveArm(WAVE.wave1+e*(WAVE.dur-WAVE.wave1)),w=clamp((60-from[0])/40,0,1);
+    P.arms[1]=from.map((v,i)=>lerp(lerp(v,to[i],q),down[i]+(v-up[i])*(1-q)+(to[i]-rest[i])*q,w));P.gestureTilt=lerp((82-from[0])/82*.035,P.gestureTilt,q);
+    if(ct>=.45){FX.gest=null;FX.gestNext=now+rand(7,11);}
+  }
+  FX.lastP = Object.assign({}, P, { look: P.look.slice(), hands: P.hands.map((h) => h.slice()), arms:P.arms.map(a=>a.slice()) });
+  // gaze and head turn toward what matters now (smoothed)
+  const G = tillyGaze(), hx = T.x, hy = T.y - T.h * 0.72;
+  let gx = 0, gy = 0;
+  if (G) { const dx = G.x - hx, dy = G.y - hy, d = Math.hypot(dx, dy) || 1; gx = dx / d; gy = dy / d; }
+  FX.gz = FX.gz || [0, 0]; FX.gz[0] += (gx - FX.gz[0]) * 0.18; FX.gz[1] += (gy - FX.gz[1]) * 0.18;
+  if (G && P.eyes === 'open') P.look = [FX.gz[0], FX.gz[1]];
+  P.headRot = clamp(FX.gz[0], -1, 1) * 0.105 * (G ? 1 : 0.3) + P.gestureTilt; P.fx = FX.gz[0] * 0.02; P.fy = FX.gz[1] * 0.012;
+  // reactions: lift (dip, then wide eyes), illegal (a quick head shake, no frown)
+  if (S.sel >= 0 && FX.liftT < 0.04) P.sy *= 0.97;
+  else if (S.sel >= 0 && FX.liftT < 0.24) P.widen = 1.15;
+  if (S.shake && S.shake.t < 0.3) P.headRot += 0.087 * Math.sin(S.shake.t * Math.PI * 2 * 9);
+  // blinks: close 50 ms, hold 30 ms, open 70 ms; 15 % are doubles
+  if (FX.blinkAt == null || now > FX.blinkAt + 0.5) { FX.blinkAt = now + rand(2.5, 5); FX.blinkDouble = Math.random() < 0.15; }
+  const b = Math.min(1, blinkAmt(now - FX.blinkAt) + (FX.blinkDouble ? blinkAmt(now - FX.blinkAt - 0.18) : 0));
+  drawTilly(T.x, T.y, T.h, P, pose === 'idle' ? now : pt, b);
+}
+
+// ---------- Drawing ----------
+function text(s, x, y, size, col = '#fff', align = 'center') {
+  ctx.font = `800 ${size}px ui-rounded, system-ui, sans-serif`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round'; ctx.lineWidth = size * 0.18; ctx.strokeStyle = 'rgba(43,35,64,.6)'; ctx.strokeText(s, x, y); ctx.fillStyle = col; ctx.fillText(s, x, y);
+}
+function restartIcon(R, pulse = 0) {                       // the painted round restart button (pulse = the dead-end breathing)
+  const cx = R.x + R.w / 2, cy = R.y + R.h / 2, r0 = R.w / 2 * (1 + pulse);
+  LL_ART.sprite(ctx, 'ui_restart', cx - r0, cy - r0, r0 * 2, r0 * 2);
+}
+function levelTag(R) {
+  const x = R.x, y = R.y, w = R.w, h = R.h;
+  LL_ART.sprite(ctx, 'ui_level_tag', x, y, w, h);           // the painted wooden tag; the digits stay code (ART-BRIEF §5)
+  text(String(S.level), x + w / 2, y + h * 0.6, h * (S.level > 99 ? 0.36 : 0.46), CREAM);
+}
+function checkPop(bd) {                                     // ✓ after the ring: scale 0 → 1.2 → 1.0 over 220 ms
+  if (bd == null) return 1;
+  if (bd < 0.3) return 0;
+  const u = Math.min(1, (bd - 0.3) / 0.22);
+  return u < 0.6 ? 1.2 * easeOut(u / 0.6) : 1.2 - 0.2 * ((u - 0.6) / 0.4);
+}
+function goldRim(B, dy, sweep, a) {                          // a golden ring sweeping around the rim (one-shot), or held
+  if (a <= 0) return;
+  ctx.beginPath(); ctx.ellipse(B.cx, B.by + dy - B.w * 0.67, B.w * 0.52, B.w * 0.09, 0, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * sweep);
+  ctx.lineWidth = 3; ctx.strokeStyle = `rgba(255,229,138,${a})`; ctx.stroke();
+}
+function foldFlash(x, y, t) {                               // a white starburst on the hit-stop beat (90 ms)
+  const r = L.s * 0.5 * (0.6 + 0.4 * t), a = 0.7 * (1 - t);
+  ctx.save(); ctx.translate(x, y); ctx.globalAlpha *= a; LL_ART.sprite(ctx, 'ui_star', -r, -r, r * 2, r * 2); ctx.restore();
+}
+function checkBadge(B, dy, k) {                             // the ✓ on a full basket (live, so it can pop in)
+  if (k <= 0) return;
+  const x = B.cx + B.w * 0.16, y = B.by + dy - B.w * 0.15, r = B.w * 0.085 * k;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fillStyle = INKC; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = '#fff'; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x - r * 0.47, y); ctx.lineTo(x - r * 0.12, y + r * 0.41); ctx.lineTo(x + r * 0.53, y - r * 0.47);
+  ctx.lineWidth = r * 0.35; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(); ctx.lineCap = 'butt';
+}
+function xBadge(x, y, r, a = 1) {
+  if (r < 1 || a <= 0) return;
+  const ga = ctx.globalAlpha; ctx.globalAlpha = ga * a;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fillStyle = INKC; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = r * 0.28; ctx.lineCap = 'round'; ctx.beginPath();
+  ctx.moveTo(x - r * 0.4, y - r * 0.4); ctx.lineTo(x + r * 0.4, y + r * 0.4); ctx.moveTo(x + r * 0.4, y - r * 0.4); ctx.lineTo(x - r * 0.4, y + r * 0.4); ctx.stroke();
+  ctx.lineCap = 'butt'; ctx.globalAlpha = ga;
+}
+function ghost(c, x, y, a) {                                // a dashed outline of a garment (where a run would hang)
+  if (a <= 0) return;
+  ctx.save();ctx.globalAlpha*=a;drawSpr(SPR.ghost[c],x,y);ctx.restore();
+}
+function swingOf(i, k) {                                     // peg-on swing: items sway ±8° decaying, staggered 35 ms
+  let a = 0;
+  for (const f of S.fx) if (f.kind === 'land' && f.line === i && k >= f.k0 && k < f.k0 + f.n) {
+    const tt = f.t - (k - f.k0) * 0.035; if (tt > 0) a += 0.14 * Math.exp(-tt * 6) * Math.sin(tt * 17);
+    if (tt > 0.1 && tt < 0.18) a -= 0.07 * Math.sin(Math.PI * (tt - 0.1) / 0.08);   // the hem flicks up 4° once
+  }
+  return a;
+}
+function itemRot(i, k, x) {                                  // idle sway ≤ 2 px at the hem (one shared wind field), landing swing, win gust
+  const c = S.V.lines[i][k], amp = Math.min(0.03, 2 / (GH[c] * L.s)), won = S.endShown && S.state === 'win';
+  return amp * windAt(x, S.vt) + swingOf(i, k) + (won ? Math.sin(Math.PI * Math.min(1, S.endT / 1.6)) * 0.12 * Math.sin(S.endT * 6 + k * 0.6 + i) : 0);
+}
+function pegClamp(i, k) {                                    // peg-on: the peg squashes (scaleY .85 → 1 over 120 ms)
+  for (const f of S.fx) if (f.kind === 'land' && f.line === i && k >= f.k0 && k < f.k0 + f.n) { const tt = f.t - (k - f.k0) * 0.035; if (tt >= 0 && tt < 0.12) return 0.85 + 0.15 * (tt / 0.12); }
+  return 1;
+}
+function pegState(i, k) {                                    // freed pegs snap closed one by one after a fold
+  for (const f of S.fx) if (f.kind === 'snap' && f.line === i && k >= f.k0 && k < f.k0 + f.n) return f.t < 0.12 + (k - f.k0) * 0.04 ? 2 : 0;
+  return 0;
+}
+function drawRow(i, lifted) {
+  const R = L.rows[i], s = L.s, items = S.V.lines[i], t = S.vt;
+  const sh = S.shake && S.shake.line === i ? S.shake : null;
+  const hint = FX.hint && FX.hint.ok[i] ? FX.hint.t : -1;
+  const won = S.endShown && S.state === 'win', gust = won ? Math.sin(Math.PI * Math.min(1, S.endT / 1.6)) : 0;
+  // rope: ink edge, body, twisted-strand ticks, a sunlit top edge (one path each)
+  const rw = Math.max(2, s * 0.07), sag = sagOf(i) + (ROPE[i] || 0), mx = (R.ra + R.rb) / 2;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(R.ra, R.rope); ctx.quadraticCurveTo(mx, R.rope + 2 * sag, R.rb, R.rope);
+  ctx.lineWidth = rw + 1.6; ctx.strokeStyle = 'rgba(43,35,64,.45)'; ctx.stroke();
+  ctx.lineWidth = rw; ctx.strokeStyle = '#E4D8B8'; ctx.stroke();
+  ctx.beginPath();
+  for (let x = R.ra + s * 0.09; x < R.rb; x += s * 0.18) { const tt = (x - R.ra) / (R.rb - R.ra), y = R.rope + 4 * tt * (1 - tt) * sag; ctx.moveTo(x - rw * 0.32, y - rw * 0.42); ctx.lineTo(x + rw * 0.32, y + rw * 0.42); }
+  ctx.lineWidth = Math.max(1, rw * 0.3); ctx.strokeStyle = '#C9B894'; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(R.ra, R.rope - rw * 0.32); ctx.quadraticCurveTo(mx, R.rope + 2 * sag - rw * 0.32, R.rb, R.rope - rw * 0.32);
+  ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.stroke();
+  // the free end: the painted end-block and hook, over the code hint glow
+  const bx = R.rb, hx = bx + s * 0.33;
+  if (hint >= 0 && hint < 0.5) { ctx.beginPath(); ctx.arc(hx, R.rope, s * 0.3, 0, 7); ctx.fillStyle = `rgba(255,229,138,${0.9 * (1 - hint / 0.5)})`; ctx.fill(); }
+  LL_ART.sprite(ctx, 'hook', bx, R.rope - s * 0.18, s * 0.50, s * 0.36);
+  ctx.lineCap = 'butt';
+  // garments and pegs
+  const nIt = items.length, keep = nIt - lifted;
+  const rotOf = (k, x) => itemRot(i, k, x);
+  if (!S.demo) for (let k = 0; k < keep; k++) { const x = slotX(i, k); drawSpr(SPR.sh[items[k]], x - s * 0.06, ropeY(i, x) + s * 0.08, rotOf(k, x)); }   // soft shadows first
+  for (let k = 0; k < R.cap; k++) {
+    let x = slotX(i, k);
+    const y = ropeY(i, x);
+    if (k < keep) {
+      const c = items[k], rot = rotOf(k, x);
+      if (sh && sh.why === 'colour' && k === nIt - 1 && sh.t < 0.35) x += Math.sin(sh.t * 55) * 3 * (1 - sh.t / 0.35);
+      const clash = S.demo && S.demo.ref && i === S.demo.ref.b && k === nIt - 1;   // the refused drop: its target end in full colour
+      drawSpr(S.demo && !clash ? SPR.ghost[c] : SPR.gv[c][varOf(i, k)], x, y, rot);
+      drawSpr(SPR.peg[1], x, y, 0, 1, pegClamp(i, k));
+    } else if (k < nIt) drawSpr(SPR.peg[2], x, y);              // vacated by the lifted run: jaws stay open
+    else {
+      let rot = 0;
+      if (hint >= 0) { const tt = hint - (k - nIt) * 0.025; if (tt > 0 && tt < 0.25) rot = 0.3 * Math.sin(Math.PI * tt / 0.25); }
+      drawSpr(SPR.peg[pegState(i, k)], x, y, rot);
+    }
+  }
+  if (DEV) text('ABCDEFG'[i] || '', R.ra - s * 0.16, R.rope + s * 0.55, s * 0.26, '#ffffffcc');
+}
+// Stuck, explained line by line (top to bottom, 120 ms apart, after the jolt). Each line reads as either
+// FULL (no empty peg) or WRONG END (its free pegs go dim: nothing that could hang there exists).
+// A small ghost of the line's own end run hangs from its hook with an ink ✕: that run fits nowhere.
+// The ghost hangs below the hook tip, never above it: above, a longer line's garments can hang there.
+function stuckViewT() {                                     // s since the stuck picture began (real stuck or the demo's), else -1
+  if (S.sim) return -1;
+  if (S.endShown && S.state === 'stuck') return S.endT;
+  return S.demo && S.demo.phase === 'hold' && S.demo.stuck ? S.demo.t : -1;
+}
+function stormE() {                                         // storm strength: in with the stuck picture (0.6 s), out over 250 ms after a demo hold
+  const T = stuckViewT(); if (T >= 0) return Math.min(1, T / 0.6);
+  const d = S.demo; if (!d || !d.stuck) return 0;
+  const t = d.phase === 'rewind' ? d.t : d.phase === 'reset' ? 0.6 + d.t : 1;
+  return Math.max(0, 1 - t / 0.25);
+}
+// why the run cannot go here, as a picture (never by colour alone): ✕ on a clashing end item, or ghosts that overflow the hook
+function drawIllegal(sh) {
+  const i = sh.line, R = L.rows[i], s = L.s, items = S.V.lines[i], a = Math.min(1, (0.5 - sh.t) / 0.12), pop = easeOutBack(Math.min(1, sh.t / 0.14));
+  if (sh.why === 'colour' && items.length) {
+    const x = slotX(i, items.length - 1), c = items[items.length - 1];
+    xBadge(x, ropeY(i, x) + GH[c] * s * 0.5, Math.max(11, s * 0.24) * pop, a);
+  } else if (sh.why === 'space') {
+    const src = S.sel >= 0 ? S.V.lines[S.sel] : null, c = src && src.length ? src[src.length - 1] : 'R', free = R.cap - items.length;
+    for (let k = 0; k < free; k++) { const x = slotX(i, items.length + k); ghost(c, x, ropeY(i, x), a); }
+    const over = sh.n - free, right = (L.land ? L.rx : W) - s * 0.5;
+    for (let k = 0; k < over; k++) {
+      const x = Math.min(R.rb + s * (0.95 + k * 0.95), right - (over - 1 - k) * s * 0.55);
+      ghost(c, x, R.rope + s * 0.05, a);
+      xBadge(x, R.rope + s * 0.55, s * 0.18 * pop, a);
+    }
+  }
+}
+function render() {
+  if (!LOADED || W < 2 || H < 2) return;       // no game frame before the art is in (the loading screen shows), none at zero size
+  lay();
+  const s = L.s, V = S.V;
+  ctx.drawImage(SKY_IMG,0,0,W,H);
+  drawSkyLive();
+  ctx.drawImage(BG_IMG,0,0,W,H);
+  groundShadows();
+  ctx.save();
+  if (FX.quake < 0.12) { const k = (1 - FX.quake / 0.12) * L.u * 0.012; ctx.translate(Math.sin(FX.quake * 190) * k, Math.cos(FX.quake * 150) * k * 0.6); }
+  // per-line rope offsets: landing dips (3 damped wobbles), illegal twangs, the win gust
+  const won = S.endShown && S.state === 'win';
+  for (let i = 0; i < L.rows.length; i++) ROPE[i] = won ? s * 0.1 * Math.sin(S.endT * 5 + i * 0.7) * Math.sin(Math.PI * Math.min(1, S.endT / 1.6)) : 0;
+  for (const d of FX.dips) ROPE[d.line] += d.tw ? d.amp * s * Math.exp(-d.t * 10) * Math.sin(d.t * 88) : d.amp * s * Math.exp(-d.t * 8) * Math.cos(d.t * 54);
+  // lines (the lifted run is drawn last, on top)
+  let liftN = 0;
+  if (S.sel >= 0 && !S.q.length) liftN = RULES.endRun({ items: V.lines[S.sel] }).n;
+  drawLeaf();
+  const marks = hookMarks();
+  if (marks) marks.forEach((a, i) => a > 0 && hookGlow(i, a));
+  const demo = S.demo || (S.demoPending && S.ghostQ.length ? {phase:'wait',T:1,t:0} : null), ga = demo ? 0.8 : 1;                  // the replay is a ghost board: ghost garments, faded ropes, a sepia veil
+  ctx.globalAlpha = ga;
+  for (let i = 0; i < L.rows.length; i++) drawRow(i, i === S.sel ? liftN : 0);
+  if (marks) marks.forEach((a, i) => a > 0 && !(FX.hp && (i === FX.hp.a || i === FX.hp.b)) && hookChevrons(i, a));   // one direction per spot (VIS-4)
+  if (S.shake && L.rows[S.shake.line]) drawIllegal(S.shake);
+  if (liftN) {
+    const items = V.lines[S.sel], P = liftedPositions(S.sel), lt = FX.liftT, dragging = S.drag && S.drag.on;
+    // 0–60 ms squash down, 60–180 ms pop up (easeOutBack); an illegal tap flies 40 % toward the target and springs back
+    const rise = lt < 0.06 ? -0.17 * (lt / 0.06) : easeOutBack(Math.min(1, (lt - 0.06) / 0.12));
+    let ox = 0, oy = 0;
+    if (S.shake && !dragging && L.rows[S.shake.line]) {
+      const tt = S.shake.t, k = tt < 0.14 ? easeOut(tt / 0.14) : 1 - easeOutBack(Math.min(1, (tt - 0.14) / 0.28));
+      const b = S.shake.line, tx = slotX(b, Math.min(L.rows[b].cap - 1, V.lines[b].length)), ty = ropeY(b, tx) - s * 0.35, last = P[P.length - 1];
+      ox = (tx - last.x) * 0.4 * k; oy = (ty - last.y) * 0.4 * k;
+    }
+    P.forEach((p, k) => {
+      const c = items[items.length - liftN + k], x0 = slotX(S.sel, items.length - liftN + k), y0 = ropeY(S.sel, x0);
+      const x = dragging ? p.x : p.x + ox, y = dragging ? p.y : y0 + (p.y - y0) * rise + oy;
+      if (!dragging) { ctx.beginPath(); ctx.ellipse(x0, y0 + s * 0.05, s * 0.28, s * 0.06, 0, 0, 7); ctx.fillStyle = 'rgba(43,35,64,.2)'; ctx.fill(); }
+      if (!demo) drawSpr(SPR.sh[c], x - s * 0.1, y + s * 0.16, 0);
+      drawSpr(demo && !demo.ref ? SPR.ghost[c] : SPR.hv[c][varOf(S.sel, items.length - liftN + k)], x, y, 0.07 * Math.sin(S.vt * Math.PI * 6 + k * 0.8));
+      if (!dragging) drawSpr(SPR.peg[1], x, y);
+    });
+    const up = S.sel - 1;                                     // the hem above stays on top of the lifted run (VIS-3)
+    if (!dragging && up >= 0 && !demo) {
+      const ui = V.lines[up], top = Math.min(...P.map((p) => p.y)) - s * 0.2, x0 = P[0].x - s * 0.5, x1 = P[P.length - 1].x + s * 0.5;
+      for (let k = 0; k < ui.length; k++) {
+        const x = slotX(up, k), y = ropeY(up, x);
+        if (x > x0 && x < x1 && y + GH[ui[k]] * s > top) drawSpr(SPR.gv[ui[k]][varOf(up, k)], x, y, itemRot(up, k, x));
+      }
+    }
+  }
+  // a run in flight: a little train on an arc 0.8 s above the higher line, tilting into the travel
+  const q = S.q[0];
+  if (q && q.started) {
+    for (let k = 0; k < q.n; k++) {
+      const p = clamp((q.t - k * 0.03) / q.fly, 0, 1), e = ease(p);
+      const st = q.starts && q.starts[k] ? q.starts[k] : { x: slotX(q.a, q.fromSlot + k), y: L.rows[q.a].rope };
+      const x1 = slotX(q.b, q.toSlot + k), y1 = ropeY(q.b, x1), top = Math.max(s * 0.3, Math.min(st.y, y1) - s * 0.8), midY = (st.y + y1) / 2;
+      const pos = (pp) => { const ee = ease(clamp(pp, 0, 1)); return { x: lerp(st.x, x1, ee), y: lerp(st.y, y1, ee) - 4 * ee * (1 - ee) * (midY - top) }; };
+      const sp = demo ? SPR.ghost[q.c] : SPR.hv[q.c][varOf(q.b, q.toSlot + k)], rot = Math.sin(Math.PI * p) * 0.3 * Math.sign(x1 - st.x || 1);
+      if (p > 0.15 && p < 0.85) for (const [lag, a] of [[0.05, 0.15], [0.025, 0.3]]) { const o = pos(p - lag / q.fly); drawSpr(sp, o.x, o.y, rot, 1, 1, a); }   // motion echoes
+      const o = pos(p);
+      drawSpr(sp, o.x, o.y, rot);
+    }
+  }
+  if (demo && demo.phase === 'rewind' && demo.j >= 0 && demo.steps[demo.j].flyBack) {   // rewind: the run flies home, 2x
+    const st = demo.steps[demo.j], p = ease(clamp(demo.rt / demo.per, 0, 1));
+    for (let k = 0; k < st.n; k++) {
+      const x0 = slotX(st.b, st.toSlot + k), y0 = ropeY(st.b, x0), x1 = slotX(st.a, st.fromSlot + k), y1 = ropeY(st.a, x1);
+      const top = Math.max(s * 0.3, Math.min(y0, y1) - s * 0.8), midY = (y0 + y1) / 2;
+      drawSpr(SPR.ghost[st.c], lerp(x0, x1, p), lerp(y0, y1, p) - 4 * p * (1 - p) * (midY - top), -Math.sin(Math.PI * p) * 0.3);
+    }
+  }
+  // folds (art pass 2 P1.4): slide + tilt → hit-stop flash → fold with overshoot → anticipation squash → hop with a trail → land
+  for (const f of S.folds) {
+    const n = S.st.set, cx = slotX(f.line, f.k0 + (n - 1) / 2), ry = ropeY(f.line, cx), p = f.t, gs = demo ? SPR.ghost : null;
+    const spr = (c, k) => (gs ? gs[c] : SPR.gv[c][varOf(f.line, f.k0 + k)]);
+    if (p < 0.18) {
+      const e = p < 0 ? 0 : easeOut(Math.min(1, p / 0.12));
+      for (let k = 0; k < n; k++) { const x0 = slotX(f.line, f.k0 + k), x = lerp(x0, cx + (k - (n - 1) / 2) * s * 0.4, e); drawSpr(spr(f.c, k), x, ropeY(f.line, x), Math.sign(cx - x0) * 0.105 * e, 1 - 0.2 * e, 1); }
+      if (p >= 0.12 && p < 0.21) foldFlash(cx, ry + s * 0.6, (p - 0.12) / 0.09);
+    } else if (p < 0.38) {
+      const e = clamp((p - 0.18) / 0.16, 0, 1), sq = p >= 0.34 ? (p - 0.34) / 0.04 : 0;
+      for (let k = 0; k < n; k++) drawSpr(spr(f.c, k), cx + (k - (n - 1) / 2) * s * 0.4 * (1 - e), ry, 0, 0.8, 1 - 0.72 * e, 1 - e);
+      const over = 1.15 - 0.15 * easeOutBack(e), sx = sq ? 1 + 0.15 * Math.sin(Math.PI * sq) : 1, sy = sq ? 1 - 0.2 * Math.sin(Math.PI * sq) : 1;
+      for (let k = 0; k < n; k++) drawSpr(SPR.fold[f.c], cx, ry + s * (0.75 - 0.2 * k * sy) - (1 - e) * s * 0.1 * k, 0, (0.6 + 0.4 * e) * sx, (0.6 + 0.4 * e) * over * sy, Math.min(1, e * 3));
+    } else {
+      const B = f.bi >= 0 ? L.baskets[f.bi] : L.spare, x0 = cx, y0 = ry + s * 0.75;
+      const tx = B ? B.cx : cx, ty = B ? B.by - B.w * 0.72 : H + s, sc1 = B ? B.w * 0.5 / (0.62 * s) : 1;
+      // the hop: apex 1.4 s above, but never into the HUD row; in landscape it bends through the free gap right of the hooks (VIS-8)
+      const top = Math.max(L.hud + L.pad * 2, Math.min(y0, ty) - s * 1.4), gapX = Math.max(...L.rows.map((R) => R.rb)) + s * 0.6;
+      const cxp = L.land && B ? Math.max((x0 + tx) / 2, gapX) : (x0 + tx) / 2, cyp = Math.max(L.hud + L.pad * 2 - s, 2 * top - (y0 + ty) / 2);
+      const at = (pp) => { const e = ease(clamp((pp - 0.38) / 0.32, 0, 1)), u2 = 1 - e; return { e, x: u2 * u2 * x0 + 2 * e * u2 * cxp + e * e * tx, y: u2 * u2 * y0 + 2 * e * u2 * cyp + e * e * ty }; };
+      for (let j = 6; j >= 1; j--) {                          // the trail: 6 dots 40 ms apart, each fading over 200 ms
+        const pp = p - j * 0.04; if (pp < 0.38) continue;
+        const q = at(pp), a = 0.6 * Math.max(0, 1 - (j * 0.04) / 0.24);
+        ctx.globalAlpha = ga * a; ctx.beginPath(); ctx.arc(q.x, q.y - s * 0.2, s * 0.05, 0, 7); ctx.fillStyle = COL[f.c]; ctx.fill();
+      }
+      ctx.globalAlpha = ga;
+      const q = at(p), sc = lerp(1, sc1, q.e), rot = lerp(-0.26, 0.14, q.e);
+      for (let k = 0; k < n; k++) drawSpr(SPR.fold[f.c], q.x + Math.sin(rot) * s * 0.2 * k * sc, q.y - s * 0.2 * k * sc, rot, sc, sc);
+    }
+  }
+  ctx.globalAlpha = 1;
+  if (stormE() > 0) { ctx.fillStyle = `rgba(236,240,246,${0.28 * stormE()})`; ctx.fillRect(0, 0, W, H); }   // all lines dim the same (one even veil, no edges): nothing more can move
+  if (demo) drawDemoVeil(demo);
+  // baskets (squash on landing; bounce in order on a win) and the spare pile
+  const basketView = S.demo ? S.demo.start.baskets : V.baskets;
+  L.baskets.forEach((B, j) => {
+    const full = (basketView[B.c] || 0) > B.k, sp = SPR.bk[B.c + (full ? 1 : 0)];
+    let sx = 1, sy = 1, dy = 0;
+    if (FX.bsq[j] != null) { const tt = FX.bsq[j], a = Math.exp(-tt * 8) * Math.cos(tt * Math.PI * 2 * 2 / 0.26); sx = 1 + 0.18 * a; sy = 1 - 0.16 * a; }
+    if (won) { const tt = S.endT - j * 0.09; if (tt > 0 && tt < 0.32) dy = -B.w * 0.2 * Math.sin(Math.PI * tt / 0.32); }
+    if (sp) drawSpr(sp, B.cx, B.by + dy, 0, sx, sy);
+    const bd = FX.bdone[j];
+    if (full && bd != null && bd < 0.5) goldRim(B, dy, bd < 0.3 ? bd / 0.3 : 1, bd < 0.3 ? 1 : 1 - (bd - 0.3) / 0.2);
+    if (full) checkBadge(B, dy, checkPop(bd));
+  });
+  if (L.spare) {                                              // the spare pile: put aside on a little stool (P2.6)
+    const pile = []; for (const c in COL) for (let k = 0; k < (basketView[c] || 0) - (S.st.goal[c] || 0); k++) pile.push(c);
+    const P0 = L.spare, sh = P0.w * 0.26, top = P0.by - sh;
+    const sao = ctx.createRadialGradient(P0.cx, P0.by, 0, P0.cx, P0.by, P0.w * 0.4); sao.addColorStop(0, 'rgba(43,35,64,.28)'); sao.addColorStop(1, 'rgba(43,35,64,0)');
+    ctx.save(); ctx.translate(0, P0.by); ctx.scale(1, 0.2); ctx.beginPath(); ctx.arc(P0.cx, 0, P0.w * 0.4, 0, 7); ctx.fillStyle = sao; ctx.fill(); ctx.restore();
+    LL_ART.sprite(ctx, 'stool', P0.cx - P0.w * 0.35, top - P0.w * 0.06, P0.w * 0.70, sh + P0.w * 0.06);
+    const sc = P0.w * 0.5 / (0.62 * s), bump = FX.pile < 0.3 ? 1 - 0.12 * Math.exp(-FX.pile * 10) * Math.cos(FX.pile * 30) : 1;
+    pile.slice(0, 8).forEach((c, k) => drawSpr(SPR.fold[c], P0.cx + (k % 2 ? 0.04 : -0.04) * P0.w, top - s * sc * (0.2 + 0.24 * k) * bump, (k % 2 ? 1 : -1) * 0.035 * Math.min(3, k + 1), sc, sc));
+  }
+  // Tilly
+  tillyFrame();
+  if (FX.hp && FX.v === S.V) drawTutorHand(FX.hp, FX.handT);   // FX.hp belongs to this view (a new level resets it)
+  if (FX.heart < 0.6) {                                       // a heart rises from Tilly's head after a fold lands
+    const e = FX.heart / 0.6, hx = L.T.x + L.T.h * 0.12, hy = L.T.y - L.T.h * (1.02 + 0.25 * e), r = L.T.h * 0.04 * (e < 0.2 ? easeOutBack(e / 0.2) : 1);
+    ctx.globalAlpha = e > 0.7 ? (1 - e) / 0.3 : 1; LL_ART.sprite(ctx, 'ui_heart', hx - r, hy - r, r * 2, r * 2); ctx.globalAlpha = 1;
+  }
+  // particles: soap bubbles, petals, landing puffs
+  for (const f of S.fx) {
+    if(f.kind==='puff'){const a=1-f.t/f.dur,r=f.r*(.7+.5*(1-a));ctx.save();ctx.globalAlpha=.75*a;LL_ART.sprite(ctx,f.r%2<1?'fx_puff_a':'fx_puff_b',f.x-r,f.y-r,r*2,r*2);ctx.restore();}
+    else if(f.kind==='bubble'){ctx.save();ctx.globalAlpha=1-f.t/f.dur;LL_ART.sprite(ctx,'fx_bubble',f.x-f.r,f.y-f.r,f.r*2,f.r*2);ctx.restore();}
+    else if(f.kind==='petal'){ctx.save();ctx.translate(f.x,f.y);ctx.rotate(f.rot);ctx.globalAlpha=Math.min(1,(f.dur-f.t)*3);const id=f.c==='#FFF6E6'?'fx_petal_cream':f.c==='#FFE58A'?'fx_petal_yellow':f.c==='#7CC45A'?'fx_leaf_green':'fx_petal_pink';LL_ART.sprite(ctx,id,-L.u*.016,-L.u*.008,L.u*.032,L.u*.016);ctx.restore();}
+  }
+
+  // HUD: level tag, restart (pulses gently on a dead end)
+  const hudA = doneCard() ? 1 - clamp(S.endT / 0.3, 0, 1) : 1;   // the end card: the level tag and restart fade away (one button only)
+  if (hudA > 0) { ctx.globalAlpha = hudA; levelTag(L.level); restartCue(); ctx.globalAlpha = 1; }
+  if (S.endShown) drawEnd();
+  ctx.restore();
+  if (DEV) drawDev();
+}
+function drawLeaf() {                                        // decor only: behind the lines, above the baskets' band
+  if (!L.land && L.rows.length >= 7) return;
+  if (FX.leaf == null || (FX.leaf.t0 + 6 < S.vt && FX.leaf.next < S.vt)) FX.leaf = { t0: S.vt + rand(10, 15), next: 0, y: rand(0.15, 0.6), c: Math.random() < 0.5 ? '#7CC45A' : '#F59DB6' };
+  const lf = FX.leaf, t = S.vt - lf.t0; if (t < 0 || t > 6) { if (t > 6) lf.next = S.vt; return; }
+  const xmax = L.land ? L.rx - L.u * 0.05 : W + 10, x = -10 + (xmax + 10) * (t / 6), ymax = L.land ? L.grassTop * 0.8 : L.grassTop - L.u * 0.1;
+  const y = Math.min(ymax, lf.y * L.grassTop + Math.sin(t * 1.7) * L.u * 0.03 + t * L.u * 0.01), a = Math.min(1, t * 2, (6 - t) * 2);
+  ctx.save(); ctx.globalAlpha = a; ctx.translate(x, y); ctx.rotate(Math.sin(t * 2.3) * 0.8 + t);
+  LL_ART.sprite(ctx,lf.c==='#7CC45A'?'fx_leaf_green':'fx_leaf_pink',-L.u*.018,-L.u*.009,L.u*.036,L.u*.018);ctx.restore();
+}
+// ---------- Tutorial look (design/art-pass-2.md P1.7) ----------
+function hookMarks() {                                       // teach levels: per line, the marker's alpha (0 = gone)
+  if (!teachLevel() || S.demo || S.demoPending || S.state !== 'play') return null;
+  return L.rows.map((_, i) => { const off = S.hookOff[i]; return off == null ? 1 : Math.max(0, 1 - (S.vt - off) / 0.3); });
+}
+function hookGlow(i, a) {                                    // the brass hook breathes (1.6 s, alpha .35-.8)
+  const R = L.rows[i], s = L.s, hx = R.rb + s * 0.33, br = 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(S.vt * Math.PI * 2 / 1.6 + i * 0.4));
+  const g = ctx.createRadialGradient(hx, R.rope, 0, hx, R.rope, s * 0.45);
+  g.addColorStop(0, `rgba(255,229,138,${br * a})`); g.addColorStop(1, 'rgba(255,229,138,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(hx, R.rope, s * 0.45, 0, 7); ctx.fill();
+}
+function hookChevrons(i, a) {                                // ">>" just left of the hook, above the rope, drifting right
+  const R = L.rows[i], s = L.s, h = s * 0.16, w = h * 0.55, dx = s * 0.08 * ((S.vt % 1.2) / 1.2), y = R.rope - s * 0.24;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const pass of [0, 1]) {
+    ctx.beginPath();
+    for (let k = 0; k < 2; k++) { const x = R.rb - s * 0.36 + k * w * 1.2 + dx; ctx.moveTo(x, y - h / 2); ctx.lineTo(x + w, y); ctx.lineTo(x, y + h / 2); }
+    ctx.lineWidth = pass ? s * 0.05 : s * 0.05 + 2.5; ctx.strokeStyle = pass ? `rgba(255,255,255,${a})` : `rgba(43,35,64,${0.8 * a})`; ctx.stroke();
+  }
+  ctx.lineCap = 'butt';
+}
+function demoZone() {                                        // the lines zone only (not the HUD, Tilly or the baskets)
+  const s = L.s, last = L.rows[L.rows.length - 1], x0 = Math.max(2, L.gx - s * 0.2);
+  const x1 = Math.min(L.land ? L.rx - 4 : W - 2, Math.max(...L.rows.map((R) => R.rb)) + s * 4.1);   // room for the ✕ ghosts beside the hooks
+  const y0 = L.land ? Math.max(2, L.gy - s * 0.35) : Math.max(L.pad + L.hud + 4, L.gy - s * 0.35), y1 = Math.min(H - 2, last.rope + s * 1.55);   // landscape: the HUD sits beside the lines
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+function drawDemoVeil(d) {
+  const Z = demoZone(), s = L.s;
+  const va = d.phase === 'reset' && !(S.demoPending && S.ghostQ.length) ? 1 - clamp(d.t / 0.25, 0, 1) : 1;
+  if (va <= 0) return;
+  ctx.save(); rrect(Z.x, Z.y, Z.w, Z.h, 10); ctx.clip();
+  ctx.globalCompositeOperation = 'saturation'; ctx.fillStyle = `rgba(128,128,128,${0.35 * va})`; ctx.fillRect(Z.x, Z.y, Z.w, Z.h);
+  ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = `rgba(242,232,210,${0.45 * va})`; ctx.fillRect(Z.x, Z.y, Z.w, Z.h);
+  ctx.globalCompositeOperation = 'source-over';
+  if (d.phase === 'rewind') {                                 // scanline shimmer: 3 white lines sweep down every 200 ms
+    ctx.fillStyle = 'rgba(255,255,255,.12)';
+    for (let k = 0; k < 3; k++) { const y = Z.y + (((d.t / 0.2) + k / 3) % 1) * Z.h; ctx.fillRect(Z.x, y, Z.w, Math.max(2, s * 0.05)); }
+  }
+  ctx.restore();
+  ctx.globalAlpha = va;                                       // film border: cream frame + 4 ink corner brackets
+  rrect(Z.x + 6, Z.y + 6, Z.w - 12, Z.h - 12, 8); ctx.lineWidth = 3; ctx.strokeStyle = CREAM; ctx.stroke();
+  const c = Math.min(Z.w, Z.h) * 0.08; ctx.lineWidth = 3; ctx.strokeStyle = INKC; ctx.lineCap = 'round'; ctx.beginPath();
+  for (const [x, y, sx, sy] of [[Z.x + 6, Z.y + 6, 1, 1], [Z.x + Z.w - 6, Z.y + 6, -1, 1], [Z.x + 6, Z.y + Z.h - 6, 1, -1], [Z.x + Z.w - 6, Z.y + Z.h - 6, -1, -1]]) {
+    ctx.moveTo(x, y + sy * c); ctx.lineTo(x, y); ctx.lineTo(x + sx * c, y);
+  }
+  ctx.stroke(); ctx.lineCap = 'butt';
+  if (d.phase === 'rewind') {                                 // the rewind glyph (two left-pointing triangles), not text
+    const h = s * 0.4, cx = Z.x + Z.w / 2, cy = Z.y + h * 0.9, w = h * 0.75;
+    ctx.beginPath();
+    for (const ox of [-w * 0.05, w * 0.85]) { ctx.moveTo(cx - w + ox, cy); ctx.lineTo(cx + ox, cy - h / 2); ctx.lineTo(cx + ox, cy + h / 2); ctx.closePath(); }
+    ctx.fillStyle = '#fff'; ctx.fill(); ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.strokeStyle = OUT; ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawHand(x, y, pressed, flip, a) {                  // Tilly's mitten from the atlas; (x, y) = the fingertip
+  const sp = SPR.hand[pressed ? 1 : 0]; if (!sp) return;
+  drawSpr(sp, x, y + (pressed ? L.s * 0.08 : 0), 0, flip ? -1 : 1, 1, a);
+}
+function ripple(x, y, age) {                                 // 2 rings from the touch point; the second 90 ms later
+  const s = L.s;
+  for (const off of [0, 0.09]) {
+    const t = (age - off) / 0.45; if (t < 0 || t > 1) continue;
+    ctx.beginPath(); ctx.arc(x, y, s * 0.6 * easeOut(t), 0, 7); ctx.lineWidth = 3 - 2 * t; ctx.strokeStyle = `rgba(255,255,255,${0.9 * (1 - t)})`; ctx.stroke();
+  }
+}
+function arcPts(p0, p1) {                                    // the real flight's arc (apex 0.8 s above the higher end)
+  const s = L.s, top = Math.max(s * 0.3, Math.min(p0.y, p1.y) - s * 0.8), midY = (p0.y + p1.y) / 2, pts = [];
+  for (let k = 0; k <= 40; k++) { const e = k / 40; pts.push({ x: lerp(p0.x, p1.x, e), y: lerp(p0.y, p1.y, e) - 4 * e * (1 - e) * (midY - top) }); }
+  return pts;
+}
+function routePts(p0, p1, a, b, dropY) {                     // a rounded path through free space: it never crosses a garment
+  const s = L.s, lo = Math.min(a, b), hi = Math.max(a, b);
+  let col = 0; for (let i = lo; i <= hi; i++) col = Math.max(col, L.rows[i].rb + s * 0.62);
+  col = Math.min(col, (L.land ? L.rx : W) - s * 0.45);     // the path and the hand riding it stay on screen (VIS-4)
+  const y0 = p0.y, y1 = p1.y, dir = y1 >= y0 ? 1 : -1, r = Math.max(1, Math.min(s * 0.35, Math.abs(y1 - y0) / 2)), r2 = s * 0.16, raw = [];
+  const seg = (ax, ay, bx, by, n) => { for (let i = 0; i < n; i++) raw.push({ x: lerp(ax, bx, i / n), y: lerp(ay, by, i / n) }); };
+  const arc = (cx, cy, rr2, a0, a1, n) => { for (let i = 0; i < n; i++) { const t = lerp(a0, a1, i / n); raw.push({ x: cx + Math.cos(t) * rr2, y: cy + Math.sin(t) * rr2 }); } };
+  seg(p0.x, y0, col - r, y0, 24); arc(col - r, y0 + r * dir, r, -Math.PI / 2 * dir, 0, 8);
+  seg(col, y0 + r * dir, col, y1 - r * dir, 24); arc(col - r, y1 - r * dir, r, 0, Math.PI / 2 * dir, 8);
+  if (dropY != null) { seg(col - r, y1, p1.x + r2, y1, 24); arc(p1.x + r2, y1 + r2, r2, -Math.PI / 2, -Math.PI, 6); raw.push({ x: p1.x, y: dropY }); }   // ends pointing DOWN onto the peg
+  else { seg(col - r, y1, p1.x, y1, 24); raw.push({ x: p1.x, y: y1 }); }
+  const acc = [0]; for (let i = 1; i < raw.length; i++) acc.push(acc[i - 1] + Math.hypot(raw[i].x - raw[i - 1].x, raw[i].y - raw[i - 1].y));
+  const out = [], tot = acc[acc.length - 1] || 1;          // resample to 41 points evenly spaced by length
+  for (let k = 0, j = 0; k <= 40; k++) { const d = tot * k / 40; while (j < acc.length - 2 && acc[j + 1] < d) j++; const u = (d - acc[j]) / ((acc[j + 1] - acc[j]) || 1); out.push({ x: lerp(raw[j].x, raw[j + 1].x, u), y: lerp(raw[j].y, raw[j + 1].y, u) }); }
+  return out;
+}
+function arcAt(pts, e) { const f = clamp(e, 0, 1) * (pts.length - 1), i = Math.min(pts.length - 2, Math.floor(f)), u = f - i; return { x: lerp(pts[i].x, pts[i + 1].x, u), y: lerp(pts[i].y, pts[i + 1].y, u) }; }
+function drawArc(pts, tip, a) {                              // dotted arc grown to `tip` (0..1) with an arrowhead at its end
+  if (tip <= 0 || a <= 0) return;
+  const s = L.s, n = Math.max(1, Math.round(tip * (pts.length - 1)));
+  ctx.globalAlpha = a; ctx.fillStyle = '#fff'; ctx.strokeStyle = OUT; ctx.lineWidth = 1;
+  let acc = 0;
+  for (let k = 1; k <= n; k++) {
+    acc += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+    if (acc >= s * 0.22 && k < n - 1) { acc = 0; ctx.beginPath(); ctx.arc(pts[k].x, pts[k].y, s * 0.045, 0, 7); ctx.fill(); ctx.stroke(); }
+  }
+  const p = pts[n], q = pts[n - 1], ang = Math.atan2(p.y - q.y, p.x - q.x), h = s * 0.2;
+  ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(ang); ctx.beginPath(); ctx.moveTo(h * 0.5, 0); ctx.lineTo(-h * 0.5, -h * 0.45); ctx.lineTo(-h * 0.5, h * 0.45); ctx.closePath();
+  ctx.fill(); ctx.lineWidth = 1.5; ctx.stroke(); ctx.restore();
+  ctx.globalAlpha = 1;
+}
+// the demo beat (2.7 s loop): glide in → press the source end item (ripple) → the arc grows and the hand rides it →
+// press the target's free end (ripple) → hold → fade → rest. Once the source is lifted: only the target is tapped.
+function drawTutorHand(hp, t) {
+  const s = L.s, la = S.V.lines[hp.a], lb = S.V.lines[hp.b];
+  if (t < 0 || !L.rows[hp.a] || !L.rows[hp.b] || !la || !lb || !la.length) return;
+  const c = la[la.length - 1];
+  const sx = slotX(hp.a, la.length - 1), sr = ropeY(hp.a, sx), tx = slotX(hp.b, Math.min(L.rows[hp.b].cap - 1, lb.length)), tr = ropeY(hp.b, tx);
+  const src = { x: sx, y: sr + GH[c] * s * 0.82 }, tgt = { x: tx, y: tr };   // press low on the item: the mitten shows below it   // the target press, ripple and arrow all meet at its free peg
+  const pts = routePts(hp.lifted ? { x: sx + s * 0.4, y: sr - s * 0.25 } : { x: sx, y: sr - s * 0.25 }, { x: tx, y: tr - s * 0.32 }, hp.a, hp.b, tr - s * 0.13);
+  const home = { x: L.T.x + (L.land ? -0.3 : 0.3) * L.T.h, y: L.T.y - L.T.h * 0.5 }, flip = L.land;
+  let pos = tgt, pressed = false, ha = 1, tip = 1, aa = 1, onItem = false;
+  if (hp.lifted) {
+    const T = t % 1.5; ha = Math.min(1, t / 0.2); pressed = T >= 0.3 && T < 0.42;
+    drawArc(pts, 1, 0.9 * ha);
+    if (T >= 0.3) ripple(tgt.x, tgt.y, T - 0.3);
+  } else {
+    const T = t % 2.7;
+    if (T >= 2.1) return;                                    // rest
+    if (T < 0.35) { const e = ease(T / 0.35); pos = { x: lerp(home.x, src.x, e), y: lerp(home.y, src.y, e) }; ha = Math.min(1, T / 0.15); tip = 0; onItem = T > 0.25; }
+    else if (T < 0.47) { pos = src; pressed = true; tip = 0; onItem = true; }
+    else if (T < 1.1) {
+      tip = clamp((T - 0.47) / 0.4, 0, 1);
+      const e = clamp((T - 0.53) / 0.4, 0, 1), p = arcAt(pts, e);
+      pos = { x: p.x + lerp(src.x - pts[0].x, tgt.x - pts[40].x, e), y: p.y + lerp(src.y - pts[0].y, tgt.y - pts[40].y, e) };
+      onItem = e < 0.1;
+    } else if (T < 1.22) pressed = true;
+    else { ha = 1 - clamp((T - 1.8) / 0.25, 0, 1); aa = 1 - clamp((T - 1.8) / 0.3, 0, 1); }
+    drawArc(pts, tip, 0.9 * aa);
+    if (T >= 0.35 && T < 0.9) ripple(src.x, src.y, T - 0.35);
+    if (T >= 1.1 && T < 1.65) ripple(tgt.x, tgt.y, T - 1.1);
+  }
+  drawHand(pos.x, pos.y, pressed, flip, ha * (onItem ? 0.7 : 0.95));   // a pointer, not a cover: see-through on an item
+  if (onItem) drawSpr(SPR.hv[c][varOf(hp.a, la.length - 1)], sx, sr, itemRot(hp.a, la.length - 1, sx));   // the item (with its halo) stays on top
+}
+function restartCue() {                                     // the dead end: the restart button pulses gently (no glow, no rays)
+  const t = S.endT, pulse = S.endShown && S.state === 'stuck' ? 0.05 * (0.5 + 0.5 * Math.sin(t * Math.PI * 2 * 0.9)) * Math.min(1, t / 0.6) : 0;
+  restartIcon(L.restart, pulse);
+}
+function drawEnd() {
+  const won = S.state === 'win', e = easeOutBack(Math.min(1, S.endT / 0.35));
+  const P = endButton();
+  if (!P) return;
+  const br = P.r * (1 + 0.04 * Math.sin(S.endT * 5)) * e, bx = P.x, by = P.y;
+  if (br < 2) return;
+  ctx.beginPath(); ctx.arc(bx, by + br * 0.1, br, 0, 7); ctx.fillStyle = 'rgba(43,35,64,.22)'; ctx.fill();
+  if (lastWin()) {                                          // the end card: the painted round replay button (play again from level 2) + "All done!"
+    LL_ART.sprite(ctx, 'ui_restart', bx - br * 1.1, by - br * 1.1, br * 2.2, br * 2.2);
+    const a = clamp((S.endT - 0.3) / 0.35, 0, 1);
+    if (a > 0) { ctx.globalAlpha = a; text('All done!', P.x, P.ty, P.fs, CREAM); ctx.globalAlpha = 1; }
+  } else if (won) LL_ART.sprite(ctx, 'ui_next', bx - br * 1.42, by - br * 1.42, br * 2.84, br * 2.84);   // the painted sun play button
+  else restartIcon({ x: bx - br, y: by - br, w: br * 2, h: br * 2 });
+}
+// the end card's words sit above its button, or below it when the button is high up (the HUD row); fs = the font size
+function doneText(P, maxW = W) {
+  const fs = Math.max(16, Math.min(clamp(L.u * 0.075, 22, 40), maxW / 5)), up = P.y - P.r * 1.3 - fs * 0.7;
+  return Object.assign(P, { fs, ty: up - fs * 0.6 >= L.hud + L.pad * 1.5 ? up : P.y + P.r * 1.3 + fs * 0.7 });
+}
+const doneCard = () => lastWin() && S.endShown;              // the end card is up (HUD hidden; any tap or key plays again)
+// the end button sits in free space (below the lines or right of them); else, on a win, in the HUD row where the sun is
+function endButton() {
+  if (S.state !== 'win') return null;                       // stuck: the pulsing HUD restart is the one retry cue (VIS-1)
+  const r = Math.max(26, L.u * 0.085), last = L.rows[L.rows.length - 1], bottom = last.y + last.h, cx = L.gx + L.gw / 2;
+  const mid = L.gy + (bottom - L.gy) / 2, right = L.gx + L.gw, room = (L.land ? L.rx : W) - right;
+  const done = lastWin() ? doneText : (P) => P;
+  if (!L.land && L.grassTop - bottom >= r * 2.4) return done({ x: cx, y: (bottom + L.grassTop) / 2, r });
+  if (room >= r * 2.4) return done({ x: right + room / 2, y: mid, r }, room - L.pad);
+  if (S.state !== 'win') return null;                       // stuck: the pulsing restart button is the cue (never two retry buttons)
+  if (lastWin()) return doneText({ x: L.sun.x, y: L.pad + L.hud / 2, r: Math.min(r, L.hud * 0.62) });
+  return { x: L.sun.x, y: L.pad + L.hud / 2, r: Math.min(r, L.hud * 0.62) };   // win: the sun itself becomes the play button
+}
+
+// ---------- Dev mode ----------
+function devChips() {
+  const n = LEVEL_DATA.length, per = Math.min(10, n), sz = Math.min(40, (W - 40) / per - 6), x0 = (W - per * (sz + 6)) / 2;
+  return LEVEL_DATA.map((_, i) => ({ n: i + 1, x: x0 + (i % per) * (sz + 6), y: H * 0.3 + Math.floor(i / per) * (sz + 6), w: sz, h: sz }));
+}
+function drawDev() {
+  ctx.fillStyle = 'rgba(0,0,0,.5)'; rrect(L.dev.x, L.dev.y, L.dev.w, L.dev.h, 6); ctx.fill();
+  text('DEV', L.dev.x + L.dev.w / 2, L.dev.y + L.dev.h / 2, L.hud * 0.3, '#ffcf1f');
+  if (!S.devOpen) return;
+  ctx.fillStyle = 'rgba(10,15,30,.75)'; ctx.fillRect(0, 0, W, H);
+  devChips().forEach((c) => {
+    ctx.fillStyle = c.n === S.level ? '#ffcf1f' : '#39406a'; ctx.fillRect(c.x, c.y, c.w, c.h); text(String(c.n), c.x + c.w / 2, c.y + c.h / 2, c.w * 0.45);
+  });
+}
+function devTap(x, y) {
+  const c = devChips().find((r) => hit(r, x, y));
+  S.devOpen = false;
+  if (c) startLevel(c.n);
+}
+
+// ---------- Input (touch, mouse, keyboard) ----------
+const endReady = () => S.endShown && S.endT > 0.35;
+function advance() {
+  if (!endReady()) return;
+  if (lastWin()) { startLevel(Math.min(2, LEVEL_DATA.length)); persist(); return; }   // play again: from level 2 (the tutorial is not needed again)
+  startLevel(S.state === 'win' ? S.level + 1 : S.level);
+}
+// a tap (or number key) on line i: lift, put back, or move the lifted run there
+function tapLine(i) {
+  if (S.state !== 'play') return;
+  flushAnims();
+  if (i < 0 || i >= S.st.lines.length) { putBack(); return; }
+  if (S.sel < 0) select(i);
+  else if (S.sel === i) putBack();
+  else tryMove(S.sel, i);
+}
+cv.addEventListener('pointerdown', (e) => {
+  e.preventDefault(); if (!LOADED) return;                   // nothing to touch on the loading screen
+  FX.inputAt = S.vt;
+  if (S.paused) return;                                      // paused: no input, and no AudioContext is created or resumed
+  audioInit();
+  const x = e.clientX, y = e.clientY; lay();
+  if (S.devOpen) { devTap(x, y); return; }
+  if (DEV && hit(L.dev, x, y)) { S.devOpen = true; return; }
+  if (skipDemo()) return;                                    // any tap during the tutorial replay only skips it
+  if (hit(L.restart, x, y) && !doneCard()) { restart(); return; }
+  if (S.state !== 'play') { advance(); return; }
+  flushAnims();
+  const i = lineAt(x, y);
+  if (i >= 0 && (S.sel < 0 || S.sel === i)) {            // may become a drag
+    const fresh = S.sel < 0;
+    if (fresh && !select(i)) return;
+    S.drag = { id: e.pointerId, line: i, x, y, x0: x, y0: y, on: false, fresh };
+    try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+    return;
+  }
+  tapLine(i);
+});
+cv.addEventListener('pointermove', (e) => {
+  const d = S.drag; if (!LOADED || !d || d.id !== e.pointerId || S.paused) return;
+  d.x = e.clientX; d.y = e.clientY;
+  if (!d.on && Math.hypot(d.x - d.x0, d.y - d.y0) > Math.max(8, L.s * 0.3)) d.on = true;
+});
+function pointerEnd(e) {
+  const d = S.drag; if (!LOADED || !d || d.id !== e.pointerId) return;
+  if (S.paused || S.state !== 'play') { S.drag = null; return; }
+  if (d.on) {
+    const t = lineAt(e.clientX, e.clientY);
+    if (t >= 0 && t !== d.line) { const r = tryMove(d.line, t); if (!r.ok) S.drag = null; return; }   // illegal: springs back, stays lifted
+    S.drag = null; putBack();
+  } else { S.drag = null; if (!d.fresh) putBack(); }
+}
+cv.addEventListener('pointerup', pointerEnd);
+cv.addEventListener('pointercancel', (e) => { if (S.drag && S.drag.id === e.pointerId) S.drag = null; });
+window.addEventListener('keydown', (e) => {
+  if (!LOADED) return;
+  FX.inputAt = S.vt;
+  if (S.paused) return;
+  audioInit();
+  if (!S.devOpen && !/^(Shift|Control|Alt|Meta)/.test(e.key) && skipDemo()) return;   // any key skips the replay
+  const m = /^(?:Digit|Numpad)([1-7])$/.exec(e.code);
+  if (m) { if (S.state === 'play') tapLine(Number(m[1]) - 1); else advance(); return; }
+  if (e.code === 'KeyR') { if (doneCard()) advance(); else restart(); return; }
+  if (e.code === 'Escape') { if (S.devOpen) S.devOpen = false; else putBack(); return; }
+  if ((e.code === 'Enter' || e.code === 'Space') && S.state !== 'play') { advance(); return; }
+  if (DEV && e.code === 'BracketRight') startLevel(Math.min(LEVEL_DATA.length, S.level + 1));
+  if (DEV && e.code === 'BracketLeft') startLevel(Math.max(1, S.level - 1));
+});
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ---------- Pause / resume: only via the SDK (never the Page Visibility API) ----------
+if (YT) {
+  // onPause: the art loader starts no new request, the save holds the level to come back to (the next one on a win screen)
+  YT.system.onPause(() => { S.paused = true; S.drag = null; LL_ART.setPaused(true); persist(); if (AU.ctx) AU.ctx.suspend(); });
+  YT.system.onResume(() => { S.paused = false; lastT = performance.now(); LL_ART.setPaused(false); if (AU.ctx && AU.enabled) AU.ctx.resume(); });
+}
+
+// ---------- Main loop & boot ----------
+let lastT = 0;
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - lastT) / 1000)); lastT = now;
+  if (!S.paused) { dprCheck(); update(dt); fxTick(dt); render(); }
+  requestAnimationFrame(frame);
+}
+// Loading screen: one flat sky colour and a centred progress bar, nothing else (no code-drawn game art and no text, owner rule).
+// The bar: a cream track with an ink rim and a deep-blue fill; while a file waits on a retry, or nothing has arrived for 1 s,
+// a soft band sweeps along the track so the screen always reads as "loading". loadBar() is the bar's box (tools/verify-no-fallback.mjs).
+const LOADV = { k: 0, at: 0, last: -1 };
+function loadBar() {
+  const w = Math.round(Math.min(280, W * 0.62)), h = Math.round(clamp(Math.min(W, H) * 0.045, 14, 22));
+  return { x: Math.round((W - w) / 2), y: Math.round(H * 0.5 - h / 2), w, h };
+}
+function drawLoading() {
+  if (W < 2 || H < 2) return;
+  const now = performance.now() / 1000, B = loadBar(), k = LL_ART.total ? LL_ART.loaded / LL_ART.total : 0;
+  if (k !== LOADV.last) { LOADV.last = k; LOADV.at = now; }
+  LOADV.k += (k - LOADV.k) * (k < LOADV.k ? 1 : 0.25);         // the fill glides to the new value
+  ctx.fillStyle = '#7CC4F8'; ctx.fillRect(0, 0, W, H);
+  rrect(B.x, B.y, B.w, B.h, B.h / 2); ctx.fillStyle = CREAM; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(43,35,64,.45)'; ctx.stroke();
+  const p = Math.max(3, Math.round(B.h * 0.2)), ix = B.x + p, iy = B.y + p, iw = B.w - p * 2, ih = B.h - p * 2;
+  const fw = LOADV.k > 0.002 ? Math.max(ih, iw * LOADV.k) : 0;
+  if (fw) { rrect(ix, iy, fw, ih, ih / 2); ctx.fillStyle = '#2F6BB5'; ctx.fill(); }
+  if (LL_ART.waiting > 0 || now - LOADV.at > 1) {             // waiting: a gentle indeterminate shimmer along the track
+    const bw = iw * 0.32, x = ix - bw + ((now * 0.55) % 1) * (iw + bw);
+    const band = (w, rgb, a) => {                              // a soft band, clipped to the first w px of the track
+      const g = ctx.createLinearGradient(x, 0, x + bw, 0);
+      g.addColorStop(0, `rgba(${rgb},0)`); g.addColorStop(0.5, `rgba(${rgb},${a})`); g.addColorStop(1, `rgba(${rgb},0)`);
+      ctx.save(); rrect(ix, iy, w, ih, ih / 2); ctx.clip(); ctx.fillStyle = g; ctx.fillRect(x, iy, bw, ih); ctx.restore();
+    };
+    band(iw, '47,107,181', 0.3);                                // blue over the cream track
+    if (fw) band(fw, '255,246,230', 0.45);                      // cream over the blue fill
+  }
+}
+function loadingFrame() { if (LOADED) return; if (!S.paused) { dprCheck(); drawLoading(); } requestAnimationFrame(loadingFrame); }
+startLevel(1);                                // sim state only: nothing of the game is drawn before the art is in
+render();                                     // headless only (lays out L for the tools); in a browser it draws nothing yet
+drawLoading();
+if (YT) YT.game.firstFrameReady();            // the loading screen is the first frame
+if (!HEADLESS) requestAnimationFrame(loadingFrame);
+// a reload after the last level: the end card again, on the finished yard (every basket full, the lines empty)
+function showDone() {
+  S.st.lines.forEach((l) => { l.items = []; }); S.st.baskets = Object.assign({}, S.st.goal);
+  S.V = viewOf(S.st); S.state = 'win'; S.stateT = 0; S.ghostQ = []; S.demoPending = false;
+}
+window.LL_ART_READY = Promise.all([loadSave(), LL_ART.load()]).then(async ([save]) => {
+  await LL_ART.whenRunning();                 // paused while loading (onPause): nothing starts until onResume
+  saveLoaded = true;
+  S.best = save.best;
+  const devLevel = !YT ? parseInt(URLQ.get('level'), 10) : NaN, dev = devLevel >= 1 && devLevel <= LEVEL_DATA.length;
+  S.visitLevel = 0;                           // the boot startLevel(1) above was sim state only: this is the player's first visit (L1 plays its pre-play demo)
+  try { startLevel(dev ? devLevel : save.level); if (!dev && save.done) showDone(); }
+  catch (e) { S.visitLevel = 0; startLevel(1); }   // never hang on the loading screen
+  LOADED = true; L.key = '';                  // the layout caches are built from the painted art on this first real frame
+  render();
+  if (YT) YT.game.gameReady();                // only once the art is in and the level is interactive
+  requestAnimationFrame((t) => { lastT = t; frame(t); });
+  return (window.LL_ART_STATUS = { loaded: HEADLESS ? 0 : LL_ART.loaded - 1, failed: [], retries: LL_ART.errors.length });
+});
+</script>
+</body>
+</html>

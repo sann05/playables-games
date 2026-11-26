@@ -1,0 +1,1740 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Sand Jars</title>
+<link rel="icon" href="data:,">
+<!-- Playables SDK must load before any game code (cert: integration 1.1) -->
+<script src="https://www.youtube.com/game_api/v1"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #EBD9B6; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+  canvas { display: block; touch-action: none; position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; height: 100dvh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="art/art-data.js"></script>
+<script src="art/renderer.js"></script>
+<script>
+'use strict';
+/* Sand Jars — pour-sort puzzle: layered coloured sand in glass jars at a seaside stall.
+   Rules + data contract: design/design.md. Studio conventions (studio/PROCESS.md):
+   1. The simulation is pure and deterministic (no randomness at all). Math.random() (rand) is for visuals only.
+   2. Game logic changes state immediately; animations are visual only. While S.sim is true, no effects or audio run.
+   3. Level data is plain JSON in LEVEL_DATA, so tools can generate and verify it.
+   4. tools/playtest-api.js defines PLAYTEST (rules / describe / play) for blind playtests;
+      tools/bench.js defines BENCH.run() for the machine benchmark. Neither ships.
+
+   Globals tools can call (jar indices are 0-based here; PLAYTEST shows them 1-based):
+     a "state" is { cap, jars: ['AAB', '', ...] } (bottom -> top); S itself is a state, and so is a plain jars array (uses S.cap).
+     jarSealed(jar, cap)  topBand(jar)  pourBlock(st, a, b) -> '' or a reason code
+     legalPour(st, a, b) -> units that would move (0 = illegal)   applyPour(st, a, b) -> new state | null (pure)
+     legalPours(st) -> [[a, b, units], ...]   isWin(st)   isStuck(st)   sealedCount(st)   colourCount(st)
+     startLevel(n)  doPour(a, b) -> units moved (0 = illegal, nothing changes)  undo() -> bool  restart()
+     S.state: 'play' | 'win' | 'stuck';  S.undos (left this attempt);  S.hist (jars before each pour)
+     S.jam -> true while no pour is possible and undos are left (the attempt goes on: undo or restart) */
+
+// ---------- Tuning & levels ----------
+const TUNING = { undos: 3, pourTime: 0.48 };
+/*LEVELS-BEGIN*/
+const LEVEL_DATA = [
+  {id: 'L1', beat: 'teach', cap: 4, jars: ['BBFB','FFBF',''], hand: '1>3', note: 'teach: pour onto the empty jar or onto the same colour; a full one-colour jar is corked. Any start wins.'},
+  {id: 'L2', beat: 'teach', cap: 4, jars: ['BAAB','ABCC','CABC',''], note: 'teach: the empty jar is precious. Mint is on top twice, so mint grows there; a lone sea in it jams at once.'},
+  {id: 'L3', beat: 'develop', cap: 4, jars: ['CFCB','AFDD','CFA','DAB','BD','ABFC'], note: 'develop, cork-first and close to L2: sea, rose, mint and sun gather and rose, sea and coral cork by pour 11 (no wrong pour exists before). Then jar 2 is empty: it takes the sun from jar 3 (3>2), so the lone mint left there can take jar 1\'s mint; the mint pair from jar 1 (1>2) is fatal.'},
+  {id: 'L4', beat: 'hook', cap: 4, jars: ['BEHE','HBBE','HFF','BHE','FF'], note: 'hook 1/5, 5 jars, 4 colours, greedy-friendly (v6): sun corks at pour 2 (3>5). Three plums sit on top; gather the two on jars 1 and 4 (1>4, 4>1) and leave the plum that sits on the sea pair (jar 2) for last: moving it early (2>4, 2>1) is the trap, offered twice, and it jams at once. Shell pair goes onto the lone shell (3>4, not 4>3), the emptied jar takes plum, and plum, shell and sea cork in pours 7-10.'},
+  {id: 'L5', beat: 'hook', cap: 3, jars: ['DEG','CCF','GG','DED','F','CEF'], note: 'hook 2/5, 6 short jars (3), 5 colours: ink corks with the first pour (1>3), sun gathers and corks at pour 3. Plum goes onto jar 1\'s plum (6>1, not 1>6), mint corks (2>6), then the emptied jar takes the plum pair (1>2), not the lone rose (4>2).'},
+  {id: 'L6', beat: 'hook', cap: 5, jars: ['GACCH','HHHH','AAEE','EEE','GCAA','GGCGC'], note: 'hook 3/5, 6 tall jars (5), 5 colours, greedy-friendly (v6): shell corks with the first pour (1>2), plum with the second (3>4), coral gathers (5>3). Then the big band goes onto the small one: jar 1\'s mint pair onto the lone mint in jar 5 (1>5), because that pair sits on the coral that corks next (1>3); the lone mint onto the pair (5>1) jams at once. Later the emptied jar takes four mints in one pour (5>1) and ink corks last.'},
+  {id: 'L7', beat: 'hook', cap: 4, jars: ['DDHB','AA','GGGB','BBGH','HDDH','EE','EEAA'], note: 'hook 4/5, 7 jars, 6 colours, greedy-friendly (v6): coral corks with the first pour (7>2), plum with the second (6>7), and jar 6 is left empty. Two colours are on top twice: sea (jars 1, 3) and shell (jars 4, 5). The spare goes to sea (1>6, 3>6), whose grains sit on rose and on the ink that corks next; a shell in the spare (4>6, 5>6) jams at once. Then shell gathers from jar 4 (4>1), not from the rose jar 5 (5>1, offered twice). Ink, sea, rose and shell cork in pours 6-11.'},
+  {id: 'L8', beat: 'hook', cap: 3, jars: ['BDD','DA','ABG','CHC','CFA','FH','GGH','FB'], note: 'hook 5/5, 8 short jars (3), 7 colours: a cork cascade, coral and shell gather, then ink, coral, rose and sea cork by pour 7. Then the lone sun leaves jar 8 onto jar 5\'s sun (8>5, not 5>8), and the emptied jar takes the shell pair (6>8), not the lone mint (4>8).'},
+  {id: 'L9', beat: 'bridge', cap: 5, jars: ['EFFEF','EEFEF','BBBDD','GGDGG','GDDBB',''], note: 'bridge (owner-approved 2026-11-26), 6 tall jars (5), one spare, 5 colours: keep the spare for the colour that needs it. Sun and plum are tangled in jars 1-2; the spare takes sun (1>6, 2>6) while plum gathers, and sun and plum cork by pour 7, leaving jar 1 empty. The ink pair on top of jar 4 looks like the natural tenant of the spare (4>6, pour 1) and of the emptied jar (4>1, pour 8): both are fatal, because ink\'s other grains sit at the bottom of jars 4 and 5 and ink corks last. The emptied jar takes rose (3>1), sea corks (5>3), rose gathers (5>1), then ink and rose cork.'},
+  {id: 'L10', beat: 'develop', cap: 3, jars: ['CHB','AA','B','EHC','CEF','FAB','EHF'], note: 'develop, short jars (3), no spare (v3 L5): sea, coral and sun cork almost free in 5 pours. Then take jar 7 apart: shell onto jar 1, plum onto jar 5 (not the other way); the emptied jar takes shell, not mint.'},
+  {id: 'L11', beat: 'twist', cap: 5, jars: ['FFF','CCDED','ECHA','AAF','DDEAA','HHECF','CHEDH'], note: 'twist, tall jars (5): coral and sun cork in 4 free pours. Then three \'which way\' pours: lift the top band OFF the jar whose bottom colour you need (2>5 not 5>2, 7>5 not 5>7, 3>6 not 6>3).'},
+  {id: 'L12', beat: 'combine', cap: 3, jars: ['GFD','CCE','GEG','FDD','CEF','B','BB'], note: 'combine, short jars: sea corks at once and leaves an empty jar. Five tops could go in, only rose (on top twice) may (2 of 5 options safe). Then lift the plum off the ink jar (3>5); stacking plum onto a lone plum (2>3, 2>5) clogs a jar.'},
+  {id: 'L13', beat: 'twist', cap: 4, jars: ['EEC','AEB','BECB','CAF','BFAF','FAC'], note: 'twist, no empty jar (v3 L4): 4 free scoops spread out. Match sea and sun first to open room; mint may only leave jar 6. The greedy mint pour 1>6 jams about 3 pours later.'},
+  {id: 'L14', beat: 'hard', cap: 4, jars: ['BBAH','DABH','FFED','FAFA','DDEH','EEBH',''], note: 'hard, one empty jar: shell is on top four times and takes the spare (it corks in 4 pours); rose or coral there is fatal. Coral on sun in jar 4 is bait: coral onto coral (4>1) is offered for 5 pours and always fatal. The jar you empty later takes coral, not plum or sea.'},
+  {id: 'L15', beat: 'hard', cap: 3, jars: ['HBH','F','GED','AB','DAC','BAF','EDG','CEG','CHF'], note: 'hard, 8 colours in short jars: sun corks in 2 pours, shell gathers. Lift sea and coral off jar 4 the right way (4>1, 4>6), then the emptied jar takes ink, the colour scattered as single grains (2 of 6 options safe). The next emptied jar takes coral only (1 of 6).'},
+  {id: 'L16', beat: 'peak', cap: 4, jars: ['BB','FF','GEAC','GCGA','DEBB','GADF','DACF','ECDE'], note: 'peak, cork-first: sea and sun cork in 3 pours, mint and plum gather. The lone coral on top of the ink jar (jar 4) is a passenger: coral onto coral (4>3, 4>6) is offered at 7 pours and always fatal. It waits for jar 5 to be emptied, goes there first (4>5) and the coral pile joins it (6>5); then the ink is freed. 10 trap decisions, 20 pours.'},
+];
+/*LEVELS-END*/
+
+// Colour ids -> player-facing names (design.md), sand colours and grain textures (design/art-bible.md §3).
+const COLOURS = {
+  A: { name: 'coral', col: '#E8603F', light: '#F59A7E', dark: '#B23F25', tex: 'strata' },
+  B: { name: 'sea',   col: '#2369B8', light: '#6FA8E6', dark: '#154582', tex: 'streaks' },
+  C: { name: 'mint',  col: '#44B88C', light: '#8EE0BE', dark: '#23805E', tex: 'rings' },
+  D: { name: 'rose',  col: '#F29BBE', light: '#FBCFE0', dark: '#C9668E', tex: 'speckle' },
+  E: { name: 'plum',  col: '#6E3590', light: '#A773C4', dark: '#45205C', tex: 'pebbles' },
+  F: { name: 'sun',   col: '#F7CB3A', light: '#FFE9A0', dark: '#C9971A', tex: 'glitter' },
+  G: { name: 'ink',   col: '#1F2A44', light: '#6F86B5', dark: '#0F1526', tex: 'flecks' },
+  H: { name: 'shell', col: '#F5EBD8', light: '#FFFFFF', dark: '#C9AE85', tex: 'shells' },
+};
+const colourName = (c) => (COLOURS[c] ? COLOURS[c].name : c);
+
+// ---------- Deterministic RNG (kept for the studio convention; the puzzle itself uses no randomness) ----------
+function mulberry32(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rand = (a = 0, b = 1) => a + Math.random() * (b - a);
+
+// ---------- Playables SDK bridge (falls back to localStorage outside YouTube) ----------
+const YT = (typeof ytgame !== 'undefined' && ytgame.IN_PLAYABLES_ENV) ? ytgame : null;
+const URLQ = new URLSearchParams(location.search);
+// dev mode: level picker (tap DEV), [ ] hotkeys, ?level=N. Local server or ?dev only; never inside YouTube.
+const DEV = !YT && (/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) || URLQ.has('dev'));
+const SAVE_KEY = 'sand-jars-save-v1';
+let saveLoaded = false;
+
+// The save: { level, best, done? }. level = the level to open (1..N), best = the highest level won (0..N), done = the last
+// level was won and the player has not started the replay yet (the game reopens on the finale). Anything else in a save, from
+// an old version or a corrupt store, is read as safely as possible: only finite integers count, clamped to the level count.
+function cleanSave(o) {
+  const N = LEVEL_DATA.length, int = (v) => typeof v === 'number' && Number.isInteger(v);
+  if (!o || typeof o !== 'object') o = {};
+  const level = int(o.level) ? o.level : 1, best = int(o.best) ? o.best : 0;
+  return { level: Math.min(Math.max(1, level), N), best: Math.min(Math.max(0, best), N),
+    done: o.done === true || (int(o.level) && o.level > N) };   // an old save past the last level (the wrap bug) = finished
+}
+async function loadSave() {
+  try {
+    const raw = YT ? await YT.game.loadData() : localStorage.getItem(SAVE_KEY);
+    if (raw) return cleanSave(JSON.parse(raw));
+  } catch (e) { /* corrupt or unavailable: start fresh */ }
+  return cleanSave(null);
+}
+// One save per level change: a won level saves the next one (the last one saves done), a replay saves level 1, pause saves.
+function persist() {
+  if (!saveLoaded || S.sim) return;                          // cert: await loadData before saveData
+  const N = LEVEL_DATA.length, won = S.state === 'win', done = won && S.level >= N;
+  const save = { level: won ? Math.min(N, S.level + 1) : S.level, best: S.best };
+  if (done) save.done = true;
+  const data = JSON.stringify(save);
+  try { if (YT) YT.game.saveData(data).catch(() => {}); else localStorage.setItem(SAVE_KEY, data); } catch (e) {}
+}
+const safeScore = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+
+// ---------- Audio (respects YouTube mute; no sound before the first input) ----------
+const AU = { ctx: null, master: null, noise: null, enabled: YT ? YT.system.isAudioEnabled() : true };
+function audioInit() {
+  if (AU.ctx) { if (AU.enabled && !S.paused && AU.ctx.state === 'suspended') AU.ctx.resume(); return; }
+  try {
+    AU.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    AU.master = AU.ctx.createGain(); AU.master.connect(AU.ctx.destination);
+    const n = Math.floor(AU.ctx.sampleRate * 0.6), buf = AU.ctx.createBuffer(1, n, AU.ctx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+    AU.noise = buf;
+    setAudio(AU.enabled);
+  } catch (e) {}
+}
+function setAudio(on) {
+  AU.enabled = on;
+  if (!AU.master) return;
+  AU.master.gain.value = on ? 0.5 : 0;
+  try { if (!on) AU.ctx.suspend(); else if (!S.paused) AU.ctx.resume(); } catch (e) {}
+}
+if (YT) YT.system.onAudioEnabledChange(setAudio);
+const canSound = () => !S.sim && AU.ctx && AU.enabled && !S.paused;
+function beep(freq, dur = 0.08, vol = 0.2, type = 'sine', delay = 0) {
+  if (!canSound()) return;
+  const o = AU.ctx.createOscillator(), g = AU.ctx.createGain(), t = AU.ctx.currentTime + delay;
+  o.type = type; o.frequency.value = freq; g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g); g.connect(AU.master); o.start(t); o.stop(t + dur);
+}
+function noiseHit(t, dur, vol, type, freq, q) {   // a short filtered noise burst
+  const src = AU.ctx.createBufferSource(), f = AU.ctx.createBiquadFilter(), g = AU.ctx.createGain();
+  src.buffer = AU.noise; f.type = type; f.frequency.value = freq; f.Q.value = q;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  src.connect(f); f.connect(g); g.connect(AU.master); src.start(t, Math.random() * 0.3); src.stop(t + dur + 0.02);
+}
+// The hiss of grains while the stream runs; the band centre rises 2.4 -> 3.2 kHz as the target fills (f0/f1 = fullness).
+function sfxPour(units, f0 = 0, f1 = 1) {
+  if (!canSound() || !AU.noise) return;
+  const st = Math.min(0.28, 0.12 + 0.06 * units), t = AU.ctx.currentTime + 0.1;
+  const src = AU.ctx.createBufferSource(), f = AU.ctx.createBiquadFilter(), g = AU.ctx.createGain();
+  src.buffer = AU.noise; f.type = 'bandpass'; f.Q.value = 0.8;
+  f.frequency.setValueAtTime(2400 + 800 * f0, t); f.frequency.linearRampToValueAtTime(2400 + 800 * f1, t + st);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25, t + 0.03);
+  g.gain.setValueAtTime(0.25, t + st); g.gain.exponentialRampToValueAtTime(0.0001, t + st + 0.08);
+  src.connect(f); f.connect(g); g.connect(AU.master); src.start(t, Math.random() * 0.15); src.stop(t + st + 0.1);
+  for (let u = 0; u < units; u++) beep(1100, 0.025, 0.06, 'sine', 0.1 + st * (u + 1) / units);   // a soft tick per landed unit
+}
+// Cork pop: noise burst + a falling "thock", then a chime on the pentatonic scale by sealed count; seals on back-to-back
+// pours pitch the pop up a little (sound only).
+function sfxPop(n = 1, streak = 0) {
+  if (!canSound()) return;
+  const t = AU.ctx.currentTime, up = 1 + 0.06 * Math.min(4, streak);
+  if (AU.noise) noiseHit(t, 0.02, 0.35, 'highpass', 1800, 0.7);
+  const o = AU.ctx.createOscillator(), g = AU.ctx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(900 * up, t); o.frequency.exponentialRampToValueAtTime(300 * up, t + 0.07);
+  g.gain.setValueAtTime(0.5, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+  o.connect(g); g.connect(AU.master); o.start(t); o.stop(t + 0.1);
+  const note = PENTA[Math.max(0, Math.min(PENTA.length - 1, n - 1))];
+  beep(note, 0.45, 0.09, 'sine', 0.05); beep(note * 2, 0.25, 0.025, 'sine', 0.05);
+  if (streak > 0) beep(note * 1.5, 0.3, 0.035, 'triangle', 0.12);
+}
+function sfxThud() {                         // stuck: a low, soft thud
+  if (!canSound()) return;
+  const t = AU.ctx.currentTime, o = AU.ctx.createOscillator(), g = AU.ctx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(120, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.28);
+  g.gain.setValueAtTime(0.6, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+  o.connect(g); g.connect(AU.master); o.start(t); o.stop(t + 0.4);
+}
+function sfxTap() { beep(1800, 0.12, 0.07, 'sine'); beep(2700, 0.1, 0.045, 'sine'); }   // select: a glass clink
+function sfxNope() { beep(140, 0.06, 0.32, 'sine'); }                                  // illegal: a low thud
+function sfxScoop() { beep(620, 0.05, 0.1, 'triangle'); beep(930, 0.07, 0.06, 'sine', 0.04); }
+
+// ---------- Pure simulation (no DOM, no S writes; safe for solvers) ----------
+function stateOf(st) { return Array.isArray(st) ? { cap: S.cap, jars: st } : st; }
+function jarSealed(j, cap) { return j.length === cap && cap > 0 && j === j[0].repeat(cap); }
+function topBand(j) {                        // contiguous same-colour units on top
+  const n = j.length; if (!n) return 0;
+  let k = 1; while (k < n && j[n - 1 - k] === j[n - 1]) k++;
+  return k;
+}
+// '' when legal, else why not: nojar | same | empty | sealedSrc | sealedDst | full | mismatch
+function pourBlock(st, a, b) {
+  st = stateOf(st); const J = st.jars, cap = st.cap;
+  if (!(a >= 0 && a < J.length && b >= 0 && b < J.length)) return 'nojar';
+  if (a === b) return 'same';
+  const x = J[a], y = J[b];
+  if (!x.length) return 'empty';
+  if (jarSealed(x, cap)) return 'sealedSrc';
+  if (jarSealed(y, cap)) return 'sealedDst';
+  if (y.length >= cap) return 'full';
+  if (y.length && y[y.length - 1] !== x[x.length - 1]) return 'mismatch';
+  return '';
+}
+function legalPour(st, a, b) {
+  st = stateOf(st);
+  if (pourBlock(st, a, b)) return 0;
+  return Math.min(topBand(st.jars[a]), st.cap - st.jars[b].length);
+}
+function applyPour(st, a, b) {
+  st = stateOf(st); const k = legalPour(st, a, b); if (!k) return null;
+  const jars = st.jars.slice(), c = jars[a][jars[a].length - 1];
+  jars[a] = jars[a].slice(0, -k); jars[b] = jars[b] + c.repeat(k);
+  return { cap: st.cap, jars };
+}
+function legalPours(st) {
+  st = stateOf(st); const out = [];
+  for (let a = 0; a < st.jars.length; a++) for (let b = 0; b < st.jars.length; b++) {
+    const k = legalPour(st, a, b); if (k) out.push([a, b, k]);
+  }
+  return out;
+}
+function isWin(st) { st = stateOf(st); return st.jars.every((j) => !j.length || jarSealed(j, st.cap)); }
+function isStuck(st) { return !isWin(st) && legalPours(st).length === 0; }
+function sealedCount(st) { st = stateOf(st); return st.jars.filter((j) => jarSealed(j, st.cap)).length; }
+function colourCount(st) { st = stateOf(st); return Math.round(st.jars.join('').length / st.cap); }
+function validateLevel(L, i) {               // contract checks (design.md); returns a list of problems
+  const errs = [], cnt = {}, tag = `level ${i + 1} (${L.id || '?'})`;
+  if (![3, 4, 5].includes(L.cap)) errs.push(`${tag}: cap ${L.cap} is not 3, 4 or 5`);
+  if (!Array.isArray(L.jars) || L.jars.length < 2 || L.jars.length > 10) errs.push(`${tag}: needs 2..10 jars`);
+  (L.jars || []).forEach((j, k) => {
+    if (j.length > L.cap) errs.push(`${tag}: jar ${k + 1} '${j}' is longer than cap ${L.cap}`);
+    if (jarSealed(j, L.cap)) errs.push(`${tag}: jar ${k + 1} is sealed at the start`);
+    for (const c of j) { if (!COLOURS[c]) errs.push(`${tag}: unknown colour '${c}'`); cnt[c] = (cnt[c] || 0) + 1; }
+  });
+  for (const c in cnt) if (cnt[c] !== L.cap) errs.push(`${tag}: colour ${c} appears ${cnt[c]} times, expected ${L.cap}`);
+  if (!errs.length && isStuck({ cap: L.cap, jars: L.jars })) errs.push(`${tag}: no pour is possible at the start`);
+  return errs;
+}
+
+// ---------- Game state ----------
+const S = {
+  level: 1, cfg: null, cap: 4, jars: [], hist: [], undos: TUNING.undos, pours: 0, attempt: 1,
+  state: 'play', stateT: 0, sim: false, paused: false, best: 0, rs: 1,
+  sel: -1,                                     // selected source jar (UI)
+  // jam: no legal pour but undos are left, so the attempt stays in 'play' (only undo / restart help; the undo button pulses).
+  // With no undos left a position with no legal pour is 'stuck' (the attempt ends). The game never says why or where.
+  jam: false,
+  // visual-only below (never read by the simulation)
+  anim: null, fx: [], lift: [], shake: [], sealT: [], ovT: 0, ovFired: false, devOpen: false, t: 0,
+};
+
+const levelNo = (n) => Math.min(Math.max(1, Math.floor(Number(n)) || 1), LEVEL_DATA.length);   // 1..N, never wraps
+function levelCfg(n) { return LEVEL_DATA[levelNo(n) - 1]; }
+function startLevel(n, sameAttempt) {
+  n = levelNo(n);
+  const D = levelCfg(n);
+  Object.assign(S, {
+    level: n, cfg: D, cap: D.cap, jars: D.jars.slice(), hist: [], undos: TUNING.undos, pours: 0,
+    attempt: sameAttempt ? S.attempt + 1 : 1, state: 'play', stateT: 0, rs: n * 7919 + 1, sel: -1, jam: false,
+    anim: null, fx: [], lift: D.jars.map(() => 0), shake: D.jars.map(() => 0), sealT: D.jars.map(() => 1), ovT: 0, ovFired: false,
+  });
+  if (isStuck(S)) S.state = 'stuck';
+}
+function restart() { startLevel(S.level, true); }
+
+// The one verb: pour jar a into jar b. State changes now; the animation only shows it.
+function doPour(a, b) {
+  if (S.state !== 'play') return 0;
+  const k = legalPour(S, a, b); if (!k) return 0;
+  const c = S.jars[a][S.jars[a].length - 1];
+  S.hist.push(S.jars.slice());
+  S.jars = applyPour(S, a, b).jars;
+  S.pours++; S.sel = -1;
+  const sealed = jarSealed(S.jars[b], S.cap);
+  S.jam = false;
+  if (isWin(S)) { S.state = 'win'; S.stateT = 0; }
+  else if (isStuck(S)) {                       // no pour possible: a jam while undos are left, else the attempt ends
+    if (S.undos > 0) S.jam = true; else { S.state = 'stuck'; S.stateT = 0; }
+  }
+  if (S.state === 'win' && !S.sim) { S.best = safeScore(Math.max(S.best, S.level)); persist(); if (YT) YT.engagement.sendScore({ value: S.best }).catch(() => {}); }
+  if (!S.sim) {
+    if (S.anim) finishAnim();
+    S.anim = { a, b, c, k, t: 0, sealed };
+    if (sealed) { S.sealT[b] = 0; if (VIS.unseal && VIS.unseal.c === c) VIS.unseal = null; }
+    S.ovT = 0; S.ovFired = false;
+    sfxPour(k, (S.jars[b].length - k) / S.cap, S.jars[b].length / S.cap);
+  }
+  return k;
+}
+function undo() {
+  if (S.state !== 'play' || !S.hist.length || S.undos <= 0) return false;
+  const was = S.jars;                        // visual only: what the undo moves back
+  S.jars = S.hist.pop(); S.undos--; S.sel = -1;
+  S.jam = isStuck(S);                          // always false (the restored position had the undone pour), kept for safety
+  if (!S.sim) {                                // sand flies back along the same arc; one scoop empties with a pop
+    S.sealT = S.jars.map(() => 1);
+    const us = was.findIndex((j, i) => jarSealed(j, S.cap) && !jarSealed(S.jars[i], S.cap));   // VIS-33: that jar's seal lifts off
+    VIS.unseal = us >= 0 ? { i: us, c: was[us][0], t: 0 } : null;
+    const from = was.findIndex((j, i) => j.length > S.jars[i].length), to = S.jars.findIndex((j, i) => j.length > was[i].length);
+    S.anim = from >= 0 && to >= 0 ? { a: from, b: to, c: S.jars[to][S.jars[to].length - 1], k: S.jars[to].length - was[to].length, t: 0, sealed: false, undo: true } : null;
+    VIS.scoop = { k: S.undos, t: 0 }; sfxScoop();
+  }
+  return true;
+}
+function canSource(i) { const j = S.jars[i]; return !!j && j.length > 0 && !jarSealed(j, S.cap); }
+
+// A tap on jar i (0-based), from touch, mouse or the digit keys.
+function tapJar(i) {
+  if (S.state !== 'play' || i < 0 || i >= S.jars.length) return;
+  if (S.sel < 0) {
+    if (canSource(i)) { S.sel = i; sfxTap(); } else { nudge(i); }
+    return;
+  }
+  if (S.sel === i) { S.sel = -1; return; }
+  if (legalPour(S, S.sel, i)) { doPour(S.sel, i); return; }
+  if (canSource(i)) { S.sel = i; sfxTap(); return; }   // illegal target that can pour: switch the selection
+  nudge(i);
+}
+function nudge(i) { if (S.sim) return; S.shake[i] = 0.24; sfxNope(); }   // shake 3 cycles in 240 ms + thud + rim flash
+
+// ---------- Simulation tick ----------
+function update(dt) { S.stateT += dt; }
+
+// ---------- Visual-only tick (animations, particles, overlays; nothing below is read by the simulation) ----------
+const TAU = Math.PI * 2;
+const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
+const clampV = (x, a, b) => (x < a ? a : x > b ? b : x);
+const lerp = (a, b, t) => a + (b - a) * t;
+function easeOut(x) { return 1 - (1 - x) * (1 - x); }
+const easeOutCubic = (x) => 1 - Math.pow(1 - x, 3);
+const easeInOutQuad = (x) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
+const hash01 = (a, b) => { let h = Math.imul((a | 0) ^ Math.imul((b | 0) + 0x632BE5AB, 0x9E3779B1), 0x85EBCA6B); h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE35); h ^= h >>> 16; return (h >>> 0) / 4294967296; };
+const RGBA = new Map();
+function hexA(hex, a) {                        // '#RRGGBB' + alpha -> rgba() (cached)
+  const k = hex + a; let s = RGBA.get(k);
+  if (!s) { const n = parseInt(hex.slice(1), 16); s = `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; RGBA.set(k, s); }
+  return s;
+}
+const PENTA = [1047, 1175, 1319, 1568, 1760, 2093, 2349, 2637];   // C6 D6 E6 G6 A6 C7 D7 E7: the seal chime by sealed count
+
+// Per-attempt visual state. S.fx is a fresh array on every startLevel, so a new array = a new attempt.
+const VIS = { fxRef: null, lift: [], liftV: [], settle: [], hitStop: 0, delight: 0, blinkAt: 2.5, streak: 0, lastSealPour: -9, scoop: null, gx: 0, gy: 0.4,
+  jamT: 0,                                     // seconds the current jam (no pour possible, undos left) has been on screen
+  drag: null,                                  // the jar being dragged or gliding back: see dragTick (input + visuals only)
+  moodOverride: null };                        // dev only: force Nell's mood for lineup sheets ('idle' | 'watching' | 'delighted' | 'win';
+                                               // the unused 'worried' / 'resigned' art is still accepted here, the game never sets it)
+function visSync() {
+  if (VIS.fxRef === S.fx && VIS.lift.length === S.jars.length) return;
+  const n = S.jars.length;
+  VIS.fxRef = S.fx; VIS.lift = new Array(n).fill(0); VIS.liftV = new Array(n).fill(0); VIS.settle = new Array(n).fill(9);
+  VIS.hitStop = 0; VIS.delight = 0; VIS.streak = 0; VIS.lastSealPour = -9; VIS.scoop = null; VIS.jamT = 0; VIS.drag = null; VIS.unseal = null;
+}
+// Pour timeline (art bible §4): tilt 100 ms, stream 120 + 60/unit ms (max 280), return 100 ms. Undo: stream only, 320 ms.
+// A drag-drop pour (A.drop, VIS-30) glides from the drop point into its pose over 160 ms and home over 200 ms.
+function pourTiming(A) { return A.undo ? { t1: 0, ts: 0.26, t2: 0.06 } : { t1: A.drop ? 0.16 : 0.10, ts: Math.min(0.28, 0.12 + 0.06 * A.k), t2: A.drop ? 0.20 : 0.10 }; }
+function animPhase(A) {                        // -> { move: 0..1 out/back, p: pour progress 0..1, st: time since the stream began }
+  const T = pourTiming(A), t = A.t, e = T.t1 + T.ts;
+  const move = A.undo ? 0 : t < T.t1 ? easeOutCubic(t / T.t1) : t < e ? 1 : 1 - easeInOutQuad(clamp01((t - e) / T.t2));
+  return { move, p: clamp01((t - T.t1) / T.ts), T, total: e + T.t2, st: t - T.t1 };
+}
+function finishAnim() {
+  const A = S.anim; S.anim = null;
+  if (A && !A.undo && VIS.settle[A.b] > 0.2) VIS.settle[A.b] = 0;
+}
+function fxTick(dt) {
+  visSync();
+  dragTick(dt);                                                 // the finger never freezes, not even in a hit-stop
+  if (VIS.hitStop > 0) { VIS.hitStop -= dt; return; }          // hit-stop: the whole picture holds still for a beat
+  S.t += dt;
+  const A = S.anim, n = S.jars.length;
+  if (A) {
+    if (!A.grains) { A.grains = []; A.puffs = []; A.acc = 0; A.pacc = 0; }
+    const p0 = animPhase(A).p; A.t += dt; const ph = animPhase(A);
+    if (ph.p > 0 && ph.p < 1) {
+      A.acc += dt * 300;                                          // brief v2 §4: 30 grains / 100 ms, 8 bounce grains / 100 ms
+      while (A.acc >= 1) { A.acc -= 1; A.grains.push({ u: 0, j: rand(-1, 1), tone: Math.random(), r: rand(0.012, 0.02) }); }
+      if (!A.undo) { A.pacc += dt * 80; while (A.pacc >= 1) { A.pacc -= 1; A.puffs.push({ t: 0, x: rand(-0.22, 0.22), h: rand(0.05, 0.12), tone: Math.random() }); } }
+    }
+    const land = Math.floor(ph.p * A.k + 1e-6);                  // a ring on the surface as each whole unit lands (the sfxPour tick)
+    if (!A.undo && land > (A.landed || 0)) {
+      A.landed = land; const Jb = layout().jars[A.b];
+      if (Jb) S.fx.push({ kind: 'ring', x: Jb.cx, y: landY(Jb, S.jars[A.b].length - A.k + land), vx: 0, vy: 0, life: 0.15, max: 0.15, r: 0.15 * Jb.w, col: COLOURS[A.c].light });
+    }
+    for (const g of A.grains) g.u += dt / 0.16;
+    A.grains = A.grains.filter((g) => g.u < 1);
+    for (const q of A.puffs) q.t += dt;
+    A.puffs = A.puffs.filter((q) => q.t < 0.18);
+    if (p0 < 1 && ph.p >= 1 && !A.undo) VIS.settle[A.b] = 0;
+    if (A.t >= ph.total) finishAnim();
+  }
+  for (let i = 0; i < n; i++) {
+    const want = ((S.anim && !S.anim.undo && S.anim.a === i) || S.sel === i) ? 1 : 0;
+    VIS.liftV[i] += ((want - VIS.lift[i]) * 900 - VIS.liftV[i] * 38) * dt;      // springy lift (~90 ms, small overshoot)
+    VIS.lift[i] += VIS.liftV[i] * dt;
+    if (S.shake[i] > 0) S.shake[i] = Math.max(0, S.shake[i] - dt);
+    VIS.settle[i] += dt;
+    if (S.sealT[i] < 1) {                                          // seal timeline in seconds (1 = settled)
+      const pending = S.anim && !S.anim.undo && S.anim.b === i && animPhase(S.anim).p < 1;
+      if (!pending) {
+        if (S.sealT[i] === 0) VIS.hitStop = Math.max(VIS.hitStop, 0.07);
+        const s0 = S.sealT[i]; S.sealT[i] = Math.min(1, s0 + (s0 === 0 ? 1e-4 : dt));
+        if (s0 < 0.16 && S.sealT[i] >= 0.16) sealPop(i);
+      }
+    }
+  }
+  if (S.state !== 'play' && !S.anim) {
+    S.ovT += dt;
+    if (!S.ovFired && S.ovT > 0.12) { S.ovFired = true; if (S.state === 'win') winStart(); else sfxThud(); }
+  }
+  VIS.jamT = S.state === 'play' && S.jam && !S.anim ? VIS.jamT + dt : 0;   // a jam (undos left): the undo button pulses
+  if (VIS.delight > 0) VIS.delight -= dt;
+  nellLifeTick(dt);
+  if (VIS.scoop && (VIS.scoop.t += dt) > 0.15) VIS.scoop = null;
+  if (VIS.press && (VIS.press.t += dt) > 0.2) VIS.press = null;
+  if (VIS.enter && (VIS.enter.t += dt) > 0.36 + 0.03 * n) VIS.enter = null;
+  if (VIS.exit && (VIS.exit.t += dt) > EXIT_T) VIS.exit = null;
+  if (VIS.unseal && (VIS.unseal.t += dt) > UNSEAL_T) VIS.unseal = null;
+  if (VIS.bootFade && (VIS.bootFade.t += dt) > BOOT_FADE) VIS.bootFade = null;
+  let k = 0;
+  for (const f of S.fx) {
+    if (f.delay > 0) { f.delay -= dt; S.fx[k++] = f; continue; }
+    f.life -= dt; f.x += f.vx * dt; f.y += f.vy * dt; f.vy += (f.g || 0) * dt;
+    if (f.kind === 'drift') f.x += Math.sin(S.t * 4 + f.ph) * 14 * dt;
+    if (f.life > 0) S.fx[k++] = f;
+  }
+  S.fx.length = k;
+}
+// The cork lands: pop + chime + sparkles + a sparkle flies to the order board; Nell is delighted.
+function sealPop(i) {
+  const L = layout(), J = L.jars[i]; if (!J || !S.jars[i].length) return;
+  VIS.streak = VIS.lastSealPour === S.pours - 1 ? VIS.streak + 1 : 0; VIS.lastSealPour = S.pours;
+  sfxPop(sealedCount(S), VIS.streak);
+  VIS.delight = 0.9;
+  const x = J.cx, y = J.bottom - J.G.H - 0.06 * J.w, sc = J.w / 70;
+  for (let q = 0; q < 10; q++) {
+    const a = -Math.PI / 2 + rand(-1.5, 1.5), v = rand(70, 160) * sc;
+    S.fx.push({ kind: 'spark', x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, g: 160 * sc, life: 0.4, max: 0.4, r: J.w * rand(0.05, 0.08), col: '#FFF3B0' });
+  }
+  const ic = boardIcons(L).find((q) => q.c === S.jars[i][0]);
+  if (ic) S.fx.push({ kind: 'fly', x0: x, y0: y, x1: ic.x, y1: ic.bottom - ic.h * 0.45, x, y, vx: 0, vy: 0, life: 0.35, max: 0.35, r: Math.max(3, J.w * 0.06), col: COLOURS[S.jars[i][0]].light });
+}
+function winStart() {                          // bible §7: hit-stop, jars bounce left->right with rising chimes, grains drift up
+  VIS.hitStop = 0.12;
+  const L = layout();
+  L.jars.forEach((J, i) => {
+    if (!S.jars[i].length) return;
+    const d = 0.12 + 0.07 * i, C = COLOURS[S.jars[i][0]];
+    beep(PENTA[Math.min(PENTA.length - 1, i)], 0.32, 0.075, 'sine', d); beep(PENTA[Math.min(PENTA.length - 1, i)] * 2, 0.2, 0.02, 'sine', d);
+    const light = S.jars[i][0] === 'F' || S.jars[i][0] === 'H';   // sun and shell: a dark rim so they read on the light planks
+    for (let q = 0; q < 26; q++) {             // VIS-4: a fountain of grains in the jar's colour + sparkles, rising 1.2-1.6W above the cork
+      const star = q % 4 === 0, rise = J.w * rand(1.2, 1.6), tA = rand(0.65, 0.8), g = 2 * rise / (tA * tA), v = g * tA;
+      S.fx.push({ kind: star ? 'spark' : 'grain', delay: d + rand(0, 0.22), x: J.cx + rand(-0.18, 0.18) * J.w, y: J.bottom - J.G.H - 0.1 * J.w,
+        vx: rand(-0.8, 0.8) * J.w, vy: -v, g, life: 1.1, max: 1.1, ol: star ? (light ? C.dark : null) : hexA(C.dark, light ? 0.8 : 0.45),
+        r: star ? J.w * rand(0.1, 0.14) : Math.max(2.5, J.w * rand(0.035, 0.05)), col: star ? '#FFF3B0' : q % 3 === 1 ? C.light : C.col });
+    }
+  });
+}
+
+// ---------- Layout (art bible §1). Portrait: Nell top right, board top left, jars on a two-step stand, buttons on the counter.
+// Landscape: Nell + board in a left panel, jars centre, buttons in a right column. 1 or 2 rows, whichever gives bigger jars.
+const cv = document.getElementById('c');
+let ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  // Size to the visible area: on phones CSS 100vh includes space under the browser toolbars, so the canvas is pinned to innerWidth/innerHeight in px.
+  DPR = Math.min(window.devicePixelRatio || 1, 2); W = window.innerWidth; H = window.innerHeight;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize); window.addEventListener('orientationchange', () => setTimeout(resize, 200));
+if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+resize();
+
+let LY = null, LYkey = '';
+let L = null;                                  // last drawn layout (CSS px; ox/oy/sc for studio/tools/shoot.mjs taps)
+// Jar geometry in px for outer width w (bible §2): unit band u = 0.40w, glass wall 0.07w, base 0.08w, headroom 0.12w,
+// shoulder + neck + rim lip 0.17w. yS = straight body height, H = total height (bottom -> rim top).
+function jarGeom(w, cap) {
+  const u = 0.40 * w, yS = 0.20 * w + cap * u;
+  return { w, u, cap, yS, H: yS + 0.17 * w, base: 0.08 * w, iw: 0.86 * w, nw: 0.39 * w, rw: 0.43 * w, T: Math.max(10, Math.round(0.5 * w)) };
+}
+const GAPX = 0.5, GAPR = 0.6;                  // VIS-2: the row gap may grow by up to 0.5W while 0.6W of wall stays free above the stand
+function layout() {
+  const n = S.jars.length, cap = S.cap, nc = S.cfg ? levelColours().length : 0, key = `${W}x${H}:${DPR}:${n}:${cap}:${nc}`;
+  const bRows = nc > 4 ? 2 : 1;   // VIS-13: with many colours the order board takes two rows of bigger icons
+  if (key === LYkey && LY) return LY;
+  const port = W < H, uiScale = Math.max(1,Math.min(1.35,Math.min(W,H)/600)), m = 12*uiScale, aH = Math.round(port ? 0.085 * H : 0.12 * H);
+  let zone, nb, board, counterY, panelR = 0;
+  if (port) {
+    const extra = .03*Math.min(1,(uiScale-1)/.28);
+    zone = { x: m, y: (0.35+extra) * H, w: W - 2 * m, h: (0.55-extra) * H };
+    board = { x: 0.05 * W, y: 0.10 * H, w: 0.40 * W, h: (bRows > 1 ? 0.11 : 0.07) * H*uiScale, rows: bRows };
+    counterY = (0.33+extra) * H;
+    nb = { x: 0.50 * W, y: 0.09 * H, w: 0.45 * W, h: counterY - 0.09 * H };
+  } else {
+    panelR = 0.23 * W;
+    zone = { x: 0.24 * W, y: 0.14 * H, w: 0.66 * W, h: 0.82 * H };
+    board = { x: 0.02 * W, y: 0.135 * H, w: 0.19 * W, h: (bRows > 1 ? 0.17 : 0.10) * H*uiScale, rows: bRows };
+    counterY = 0.86 * H;
+    const top = board.y + board.h + 0.03 * H;
+    nb = { x: 0, y: top, w: 0.22 * W, h: counterY - top };
+  }
+  const jarH = 0.40 * cap + 0.37;
+  const fit = (rows) => {
+    const per = Math.ceil(n / rows), slotW = zone.w / per, rowH = zone.h / rows;
+    return { rows, per, slotW, rowH, w: Math.min(0.74 * slotW, rowH / (jarH + (rows > 1 ? 0.64 : 0.5)), Math.max(96, 0.14 * Math.min(W, H))) };   // VIS-12: tablets get bigger jars
+  };
+  let f = fit(1);
+  // 2 rows when they give clearly bigger jars; in landscape (VIS-5) already when the jars stay about as big (>= 97 %), so the
+  // display fills the wall instead of one low row standing on the counter under a bare wall
+  // VIS-32: in portrait a single row of 4+ jars that fills less than 55 % of the stand's height (few jars on a small phone)
+  // also takes 2 rows when the jars stay about as big, so they fill the wall instead of one low row under bare planks
+  if (n > 1) {
+    const f2 = fit(2), low = port && n >= 4 && (jarH + 0.5) * f.w < 0.55 * zone.h;
+    if (f2.w > f.w * (port && !low ? 1.15 : 0.97)) f = f2;
+  }
+  const w = Math.max(40, f.w), G = jarGeom(w, cap), zb = zone.y + zone.h;
+  const rowsN = f.rows === 1 ? [n] : [Math.ceil(n / 2), n - Math.ceil(n / 2)];
+  // the bottom row stands on the counter; the top row on a raised step just above the bottom row's lift room
+  // VIS-2: where the wall has room to spare above the stand, the step rises (up to +GAPX W) so a bottom-row jar can tilt to pour
+  const spare = zone.h - 2 * G.H - 0.56 * w - GAPR * w, gapX = f.rows > 1 ? clampV(spare, 0, GAPX * w) : 0;
+  const bottoms = f.rows === 1 ? [zb] : [zb - G.H - 0.30 * w - 0.12 * w - 0.14 * w - gapX, zb];
+  const split = bottoms[0] + 0.14 * w, rowInfo = [], jars = []; let idx = 0;
+  rowsN.forEach((cnt, r) => {
+    const x0 = zone.x + (zone.w - cnt * f.slotW) / 2, bottom = bottoms[r], last = r === rowsN.length - 1;
+    const hy0 = r === 0 ? zone.y : split, hy1 = last ? zb : split;
+    rowInfo.push({ x0, x1: x0 + cnt * f.slotW, bottom, shelfBottom: last ? bottom : split });
+    for (let c = 0; c < cnt; c++, idx++) {
+      const cx = x0 + (c + 0.5) * f.slotW;
+      jars.push({ i: idx, row: r, cx, bottom, w, G, uh: G.u, g: 0.07 * w, bodyH: G.yS, neckH: G.H - G.yS, hit: { x: cx - f.slotW / 2, y: hy0, w: f.slotW, h: hy1 - hy0 } });
+    }
+  });
+  const bs = 52*uiScale, nextSize=64*uiScale;
+  let undoBtn, restartBtn, nextBtn;
+  if (port) {
+    const cy = (zb + H) / 2;
+    undoBtn = { x: m, y: cy - bs / 2, w: 124*uiScale, h: bs, vertical: false };
+    restartBtn = { x: W - m - bs, y: cy - bs / 2, w: bs, h: bs };
+    nextBtn = { x: (W-nextSize)/2, y: cy-nextSize/2, w: nextSize, h: nextSize };
+  } else {
+    const x = W - m - bs;
+    restartBtn = { x, y: aH + 10, w: bs, h: bs };
+    undoBtn = { x, y: restartBtn.y + bs + 14, w: bs, h: 124*uiScale, vertical: true };
+    nextBtn = { x: W-m-nextSize+6*uiScale, y: H-m-nextSize, w: nextSize, h: nextSize };
+  }
+  const u = Math.min(nb.w / (port ? 2.7 : 2.95), nb.h / 2.95, port ? 84*uiScale : 0.22 * H);
+  LY = {
+    ox: 0, oy: 0, sc: 1, port, uiScale, aH, zone, board, rows: f.rows, rowInfo, jars, w, G,
+    nell: { cx: nb.x + nb.w / 2, headY: counterY - 2.08 * u, u, counterY, panelR, box: nb },
+    restartBtn, undoBtn, nextBtn, devBtn: { x: W - 46, y: 2, w: 40, h: 20 },
+  };
+  LYkey = key;
+  return LY;
+}
+const inRect = (r, x, y) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+
+// ---------- Rendering helpers ----------
+function rrect(x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h); ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r); ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.closePath();
+}
+function text(s, x, y, size, col = '#fff', align = 'center', weight = 800, stroke = true) {
+  ctx.font = `${weight} ${size}px system-ui, sans-serif`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  if (stroke) { ctx.lineWidth = size * 0.18; ctx.strokeStyle = 'rgba(40,30,20,.55)'; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = col; ctx.fillText(s, x, y);
+}
+function fitSize(s, size, maxW, weight) {     // largest font size <= size at which s fits in maxW
+  ctx.font = `${weight} ${size}px system-ui, sans-serif`;
+  const w = ctx.measureText(s).width;
+  return w > maxW && w > 0 ? Math.max(9, Math.floor(size * maxW / w)) : size;
+}
+// Painted-art hooks. art/renderer.js (window.SJ_INSTALL_ART, called once at boot) assigns every one of these from the raster
+// pack (art/atlases/*.webp). Nothing is drawn until every gameplay page is loaded and decoded (see boot; Nell's variant pages
+// follow in the background and she keeps her base painted frames until they arrive), so there is no code-art fallback: a
+// hook is never called before it exists. Code still draws what the art brief keeps in code (numbers, sand bands,
+// unit lines, ticks, pour stream, particles, shadows, glows).
+let star, sandTex, paintPlanks, paintCounter, paintDecor, drawNell, paintGlassFront, corkSprite, twineSprite, tagSprite,
+  miniJar, drawBoard, woodToken, replayToken, drawHand;
+function offscreen(w, h) {
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w * DPR)); c.height = Math.max(1, Math.round(h * DPR));
+  const g = c.getContext('2d'); g.setTransform(DPR, 0, 0, DPR, 0, 0); return { c, g };
+}
+function withCtx(g, fn) { const s = ctx; ctx = g; try { fn(); } finally { ctx = s; } }
+
+// ---------- Sand: painted tiles (sandTex hook), one pattern per colour and size, anchored to its jar (bible §3) ----------
+const TEX = new Map();
+const HAS_DM = typeof DOMMatrix !== 'undefined';
+// Muted sand for order-board icons of colours not corked yet: the same hue, saturation x0.55, lightness lifted toward the
+// middle (0.8 l + 0.14), so every colour stays recognisable (sea blue vs ink navy) but clearly reads "not done".
+const MUTED = {};
+function muteHex(hex) {
+  const n = parseInt(hex.slice(1), 16), r = (n >> 16) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+  let h = 0, s = 0;
+  if (d > 0) {
+    s = d / (1 - Math.abs(2 * l - 1));
+    h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  }
+  const s2 = s * 0.55, l2 = 0.8 * l + 0.14, c2 = (1 - Math.abs(2 * l2 - 1)) * s2, x = c2 * (1 - Math.abs((h % 2 + 2) % 2 - 1)), m = l2 - c2 / 2;
+  const hh = ((h % 6) + 6) % 6, [r1, g1, b1] = hh < 1 ? [c2, x, 0] : hh < 2 ? [x, c2, 0] : hh < 3 ? [0, c2, x] : hh < 4 ? [0, x, c2] : hh < 5 ? [x, 0, c2] : [c2, 0, x];
+  const to = (v) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  return '#' + to(r1) + to(g1) + to(b1);
+}
+function mutedColours(c) {
+  const C = COLOURS[c];
+  return MUTED[c] || (MUTED[c] = { name: C.name, col: muteHex(C.col), light: muteHex(C.light), dark: muteHex(C.dark), tex: C.tex });
+}
+// pattern origin = (ox, oy) in the current (jar-local) space, so grain moves with its jar and never swims
+function setPat(tex, ox, oy) { if (HAS_DM && tex.pat && tex.pat.setTransform) tex.pat.setTransform(new DOMMatrix([tex.s, 0, 0, tex.s, ox, oy])); }
+function sunSparkles(tex, ox, oy, x0, y0, x1, y1) {
+  const T = tex.T;
+  for (let ty = Math.floor((y0 - oy) / T); ty * T + oy < y1; ty++) {
+    for (let tx = Math.floor((x0 - ox) / T); tx * T + ox < x1; tx++) {
+      for (const s of tex.sparks) {
+        const x = ox + tx * T + s[0], y = oy + ty * T + s[1];
+        if (x < x0 + 1 || x > x1 - 1 || y < y0 + 1 || y > y1 - 1) continue;
+        star(x, y, 0.12 * T, '#FFFFFF', 0.9 * (0.5 + 0.5 * (0.5 + 0.5 * Math.sin(S.t * TAU / 1.6 + s[2] + tx * 1.7 + ty * 2.3))));
+      }
+    }
+  }
+}
+
+// ---------- Scene: sky, sea, beach, driftwood display wall, steps, counter (cached per layout), awning (cached per level) ----------
+let BG = null, BGkey = '', AW = null, AWkey = '', BGF = null, BGFkey = '';   // BGF: the finale's bare wall
+// landscape: the sky, clouds and sea end at the stall post's left edge (VIS-11: a cloud never shows over the post)
+function sceneBands(L) { return L.port ? { sea: 0.19 * H, beach: 0.265 * H, skyX1: W } : { sea: 0.50 * H, beach: 0.64 * H, skyX1: L.nell.panelR - Math.max(8, 0.012 * W) / 2 }; }
+function paintStep(R, w) {                       // the raised step the top row stands on: its shadow on the wall (the board is painted)
+  const x0 = R.x0 + 0.05 * w, x1 = R.x1 - 0.05 * w, y = R.bottom, top = 0.045 * w, riser = 0.12 * w;
+  const g = ctx.createLinearGradient(0, y + top + riser, 0, y + top + riser + 0.14 * w);
+  g.addColorStop(0, 'rgba(60,40,20,0.22)'); g.addColorStop(1, 'rgba(60,40,20,0)');
+  ctx.fillStyle = g; ctx.fillRect(x0 + 4, y + top + riser, x1 - x0 - 8, 0.14 * w);
+}
+function paintBack(L, bare = false) {           // bare: the finale's wall (no step, no decor shelf: the big board stands there)
+  const N = L.nell, zb = L.zone.y + L.zone.h;
+  SJ_PAINT.sea(L);                               // painted sky, sea and beach
+  if (L.port) {
+    paintPlanks(0, N.counterY, W, zb - N.counterY);
+    SJ_PAINT.counterFace(0, N.counterY, W, 0.02 * H + 1);
+    const g = ctx.createLinearGradient(0, N.counterY + 0.02 * H, 0, N.counterY + 0.02 * H + 14);
+    g.addColorStop(0, 'rgba(60,40,20,0.25)'); g.addColorStop(1, 'rgba(60,40,20,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, N.counterY + 0.02 * H, W, 14);
+    paintCounter(0, zb, W, H);
+  } else {
+    paintPlanks(N.panelR, L.aH - 6, W - N.panelR, H - L.aH + 6);
+    paintCounter(0,N.counterY,N.panelR,H);
+    const pw = Math.max(8, 0.012 * W);       // the stall post between Nell and the display
+    SJ_PAINT.post(N.panelR - pw / 2, L.aH - 6, pw, H);
+    paintCounter(N.panelR + pw / 2, zb, W, H);
+    // the awning's scalloped shadow falls 0.03h down onto the display wall
+    const sw = 0.09 * Math.min(W, H), r = sw / 2, valB = L.aH - r, d = 0.03 * H;
+    ctx.save(); ctx.beginPath(); ctx.rect(N.panelR + pw / 2, 0, W, H); ctx.clip();
+    ctx.fillStyle = 'rgba(60,40,20,0.16)'; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(W, 0); ctx.lineTo(W, valB + d);
+    for (let x = Math.ceil(W / sw) * sw; x > -sw; x -= sw) ctx.arc(x - r, valB + d, r, 0, Math.PI, false);
+    ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+  if (!bare) L.rowInfo.forEach((R, r) => { if (r < L.rows - 1) paintStep(R, L.w); });
+  if (!bare) {                                   // free wall above the jars: a little shelf of seaside bits (decor, low contrast)
+    const top = L.port ? N.counterY + 0.02 * H : L.aH + 0.04 * H, low = L.rowInfo[0].bottom - L.G.H - 0.30 * L.w - 0.75 * L.w, gap = low - top;
+    const x0 = L.port ? 0.1 * W : L.zone.x + 0.08 * L.zone.w, x1 = L.port ? 0.9 * W : L.zone.x + 0.92 * L.zone.w;   // VIS-5: landscape too
+    if (gap > 0.09 * H) paintDecor(x0, x1, top + Math.min(gap * 0.62, 0.2 * H), Math.min(46, gap * 0.4));
+  }
+  const g = ctx.createLinearGradient(0, 0, W, H);      // noon light: a warm diagonal wash from the upper left
+  g.addColorStop(0, 'rgba(255,236,200,0.12)'); g.addColorStop(1, 'rgba(255,236,200,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+function paintAwning(L) {                      // the painted awning (with its contact shadow), then the level number in code
+  const sw = 0.09 * Math.min(W, H), r = sw / 2, aH = L.aH, valB = aH - r, fold = aH * 0.42;
+  SJ_PAINT.awning(L);
+  // the level number, centred in one cream lobe of the valance (between the fold line and the scallop's bottom)
+  let k = 0; while (k * sw < 12 || k % 2) k++;
+  const top = fold + 3, bot = valB + r * 0.8, cx = k * sw + r, cy = (top + bot) / 2, s = String(S.level);
+  let fs = Math.round(Math.min(L.port ? 0.035 * H : 0.06 * H, (bot - top) * 0.92));
+  ctx.font = `bold ${fs}px Georgia, serif`;
+  const tw = ctx.measureText(s).width; if (tw > sw * 0.8) fs = Math.floor(fs * sw * 0.8 / tw);
+  ctx.font = `bold ${fs}px Georgia, serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.fillText(s, cx, cy + 1.5);
+  ctx.fillStyle = '#5B4636'; ctx.fillText(s, cx, cy);
+}
+const SEA_GLITTER = (() => { const r = mulberry32(1414), a = []; for (let q = 0; q < 14; q++) a.push([r(), r(), 2 + r() * 4, 1.8 + r() * 0.8, r() * TAU]); return a; })();
+function drawBackground(L) {
+  if (BGkey !== LYkey || !BG) { BG = offscreen(W, H); withCtx(BG.g, () => paintBack(L)); BGkey = LYkey; }
+  const fk = finaleLive() ? clamp01(finaleT() / FINALE_IN) : 0;
+  if (fk < 1) ctx.drawImage(BG.c, 0, 0, W, H);
+  // the finale's bare wall is painted ahead (at 1 s, its own frame), not in the frame that also snapshots the jars
+  const pre = fk === 0 && S.state === 'win' && isLastLevel() && S.ovT > 1 && (BGFkey !== LYkey || !BGF);
+  if (fk > 0 || pre) {                         // the finale: the step and the decor shelf fade off the wall with the jars
+    if (BGFkey !== LYkey || !BGF) { BGF = offscreen(W, H); withCtx(BGF.g, () => paintBack(L, true)); BGFkey = LYkey; }
+  }
+  if (fk > 0) {
+    ctx.save(); ctx.globalAlpha = fk; ctx.drawImage(BGF.c, 0, 0, W, H); ctx.restore();
+  }
+  const B = sceneBands(L);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, B.skyX1, B.sea); ctx.clip();       // two slow painted clouds, behind the awning
+  const cw = 0.2 * Math.min(W, H);
+  [[0.12, L.port ? 0.125 : 0.30, 1], [0.62, L.port ? 0.155 : 0.42, 0.75]].forEach(([x0, y0, s], q) => {
+    const x = ((x0 * (W + 2 * cw) + S.t * W / 60) % (W + 2 * cw)) - cw, y = y0 * H, c = cw * s;
+    SJ_PAINT.cloud(x, y, c, q);
+  });
+  ctx.restore();
+  ctx.save(); ctx.beginPath(); ctx.rect(0, B.sea, B.skyX1, B.beach - B.sea + 6); ctx.clip();   // sea: a far sail (waves and foam are painted)
+  const sx = ((S.t / 240) % 1) * (B.skyX1 + 20) - 10, sy = B.sea;
+  ctx.fillStyle = 'rgba(246,238,223,0.9)'; ctx.beginPath(); ctx.moveTo(sx, sy - 12); ctx.lineTo(sx + 6, sy - 1.5); ctx.lineTo(sx - 1, sy - 1.5); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(91,107,133,0.7)'; ctx.fillRect(sx - 3, sy - 1.5, 10, 1.5);
+  ctx.restore();
+  ctx.save(); ctx.beginPath(); ctx.rect(0, B.sea + 1, B.skyX1, B.beach - B.sea + 6); ctx.clip();
+  ctx.fillStyle = '#FFFFFF';
+  for (const [fx, fy, len, per, ph] of SEA_GLITTER) {
+    const a = 0.5 + 0.5 * Math.sin(S.t * TAU / per + ph); if (a < 0.15) continue;
+    ctx.globalAlpha = 0.75 * a; ctx.fillRect(fx * B.skyX1, lerp(B.sea + 2, B.beach - 4, fy * fy), len, 1);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  const ak = LYkey + ':' + S.level;
+  if (AWkey !== ak || !AW) { AW = offscreen(W, L.aH + 18); withCtx(AW.g, () => paintAwning(L)); AWkey = ak; }
+  ctx.drawImage(AW.c, 0, 0, W, L.aH + 18);
+}
+
+// ---------- Nell, the stall keeper (bible §6): painted bust (drawNell hook); mood, gaze, idle life and blink timing live here ----------
+// 'worried' and 'resigned' are kept only for dev lineup sheets (VIS.moodOverride); nellMood() never returns them: Nell is
+// never sad, and a jam or a stuck end must not tell the player when or where the attempt went wrong.
+const NELL_MOODS = ['idle', 'watching', 'delighted', 'worried', 'resigned', 'win'];
+function nellMood() {
+  if (DEV && NELL_MOODS.includes(VIS.moodOverride)) return VIS.moodOverride;   // dev only: lineup sheets (VIS.moodOverride = 'win')
+  if (S.state === 'win' && S.ovT > 0.12) return 'win';
+  if (VIS.delight > 0) return 'delighted';
+  if (S.anim || S.sel >= 0) return 'watching';                // a jam or a stuck end: she stays calm (idle), never sad
+  return 'idle';
+}
+function nellTarget(L, mood) {
+  let J = null;
+  if (S.anim) J = L.jars[S.anim.b];
+  else if (S.sel >= 0) J = L.jars[S.sel];
+  return J ? { x: J.cx, y: J.bottom - J.G.H * 0.6 } : null;
+}
+// Idle life (brief §8), visual-only and ticked by fxTick: a glance at the sea every 6-9 s, a slow 2-4 deg head tilt that
+// pauses while she glances (one secondary motion at a time), a blink every ~4 s of which 1 in 4 is a double.
+function nellLifeTick(dt) {
+  const N = VIS.nl || (VIS.nl = { t: 0, glanceAt: 7, glanceT: 0, blinkAt: 2.5, blinkN: 0, blinkT: -1 });
+  const idle = nellMood() === 'idle';
+  if (N.glanceT > 0) { N.glanceT = Math.max(0, N.glanceT - dt); if (!N.glanceT) N.glanceAt = S.t + rand(6, 9); }
+  else { N.t += dt; if (idle && S.t >= N.glanceAt) N.glanceT = 1.2; else if (!idle && S.t >= N.glanceAt) N.glanceAt = S.t + rand(2, 4); }
+  if (N.blinkT >= 0) { N.blinkT += dt; if (N.blinkT > (N.blinkN === 2 ? 0.34 : 0.12)) N.blinkT = -1; }
+  else if (S.t >= N.blinkAt) { N.blinkT = 0; N.blinkN = Math.random() < 0.25 ? 2 : 1; N.blinkAt = S.t + rand(3, 5); }
+}
+function nellBlinking() {
+  const N = VIS.nl; if (!N || N.blinkT < 0) return false;
+  return N.blinkN === 2 ? N.blinkT < 0.12 || (N.blinkT > 0.2 && N.blinkT < 0.32) : N.blinkT < 0.12;
+}
+
+// ---------- Jars (bible §2): the exact outline and sand clip every painted layer is fitted to ----------
+function jarOutline(G) {
+  const w = G.w, hw = w / 2, r = 0.22 * w, yS = G.yS, nw = G.nw, yN = yS + 0.10 * w;
+  ctx.beginPath(); ctx.moveTo(nw, -yN); ctx.lineTo(nw, -(yS + 0.075 * w));
+  ctx.bezierCurveTo(nw + 0.03 * w, -(yS + 0.04 * w), hw, -(yS + 0.035 * w), hw, -(yS - 0.01 * w));
+  ctx.lineTo(hw, -r); ctx.arcTo(hw, 0, hw - r, 0, r); ctx.lineTo(-hw + r, 0); ctx.arcTo(-hw, 0, -hw, -r, r);
+  ctx.lineTo(-hw, -(yS - 0.01 * w)); ctx.bezierCurveTo(-hw, -(yS + 0.035 * w), -nw - 0.03 * w, -(yS + 0.04 * w), -nw, -(yS + 0.075 * w));
+  ctx.lineTo(-nw, -yN);
+}
+function sandClip(G) {
+  const a = G.iw / 2, b = G.base, r = 0.15 * G.w, top = -G.yS;
+  ctx.beginPath(); ctx.moveTo(-a, top); ctx.lineTo(-a, -b - r); ctx.arcTo(-a, -b, -a + r, -b, r); ctx.lineTo(a - r, -b); ctx.arcTo(a, -b, a, -b - r, r); ctx.lineTo(a, top); ctx.closePath();
+}
+
+// Drawing caches (sprites, gradients, seam shapes), rebuilt whenever the layout (size, DPR, jar count, cap) changes.
+const VC = { key: '', glass: new Map(), sand: [], seal: new Map(), sil: new Map(), grad: new Map(), seam: new Map() };
+function visCaches() {
+  const k = LYkey;
+  if (VC.key === k) return;
+  VC.key = k; VC.sand = [];
+  [VC.glass, VC.seal, VC.sil, VC.grad, VC.seam].forEach((m) => m.clear());
+}
+// An offscreen sprite w x h (CSS px) whose drawing origin sits at (ox, oy); fn draws into it with ctx swapped.
+function sprite(w, h, ox, oy, fn, reuse) {
+  const o = reuse && reuse.w === w && reuse.h === h ? reuse.o : offscreen(w, h);
+  o.g.setTransform(1, 0, 0, 1, 0, 0); o.g.clearRect(0, 0, o.c.width, o.c.height); o.g.setTransform(DPR, 0, 0, DPR, DPR * ox, DPR * oy);
+  withCtx(o.g, fn);
+  return { o, c: o.c, x: -ox, y: -oy, w, h };
+}
+function blit(s) { ctx.drawImage(s.c, s.x, s.y, s.w, s.h); }
+function cachedGrad(key, make) { let g = VC.grad.get(key); if (!g) { g = make(); VC.grad.set(key, g); } return g; }
+
+// --- sand ---
+const SEAM_N = 16;
+function seamOff(G, i, k) {                    // colour seam at unit line k of jar i: seeded 1-D noise through 6 points, |y| <= 0.02W
+  const key = i + ':' + k; let s = VC.seam.get(key); if (s) return s;
+  const amp = 0.02 * G.w, p = [];
+  for (let q = 0; q < 6; q++) p.push((hash01(i * 131 + k * 17, q + 11) * 2 - 1) * amp);
+  s = new Float32Array(SEAM_N + 1);
+  for (let n = 0; n <= SEAM_N; n++) { const t = n / SEAM_N * 5, q = Math.min(4, Math.floor(t)), f = t - q; s[n] = lerp(p[q], p[q + 1], f * f * (3 - 2 * f)); }
+  VC.seam.set(key, s); return s;
+}
+function sandBands(contents, partial) {        // [{ c, a, b }] in units, bottom -> top (b may be fractional on top while pouring)
+  const bands = [];
+  for (let i = 0; i < contents.length;) { let k = i; while (k < contents.length && contents[k] === contents[i]) k++; bands.push({ c: contents[i], a: i, b: k }); i = k; }
+  if (partial && partial.amt > 0.002) {
+    const t = bands[bands.length - 1];
+    if (t && t.c === partial.c) t.b += partial.amt; else bands.push({ c: partial.c, a: contents.length, b: contents.length + partial.amt });
+  }
+  return bands;
+}
+// The free surface of the top band: y(x) = yTop - h((1 - (x/a)^2) - 2/3) + slope x (mean level stays on the unit line).
+// h = mound height (settled 0.03W, landing 0.08W); slope = the source jar's slump (jar space). Both clamped to the band.
+function sandShape(G, bands, o) {
+  const w = G.w, u = G.u, a = G.iw / 2, base = G.base, top = bands[bands.length - 1], bh = (top.b - top.a) * u;
+  const h = Math.min(o.h, Math.max(0, 1.2 * bh - 0.03 * w));
+  const maxS = Math.max(0, (0.9 * bh - 2 * h / 3) / a), slope = clampV(o.slope || 0, -maxS, maxS);
+  const yTop = -(base + top.b * u);
+  const X = (n) => lerp(-a - 1, a + 1, n / SEAM_N);
+  const sy = (x) => { const t = x / a; return yTop - h * ((1 - t * t) - 2 / 3) + slope * x; };
+  const seam = (k, n) => -(base + k * u) + seamOff(G, o.i, k)[n];
+  return { top, h, slope, yTop, X, sy, seam, a, base, u, w };
+}
+function cylGrad(G) {                          // horizontal cylinder shading over the sand (the centre 40 % keeps its colour)
+  const a = G.iw / 2;
+  return cachedGrad('cyl', () => {
+    const g = ctx.createLinearGradient(-a, 0, a, 0);
+    [[0, 'rgba(40,25,10,0.30)'], [0.10, 'rgba(40,25,10,0.10)'], [0.28, 'rgba(255,250,235,0)'], [0.36, 'rgba(255,250,235,0.14)'],
+      [0.46, 'rgba(255,250,235,0)'], [0.80, 'rgba(40,25,10,0.06)'], [1, 'rgba(40,25,10,0.34)']].forEach(([k, c]) => g.addColorStop(k, c));
+    return g;
+  });
+}
+function paintSand(G, bands, o) {
+  const S2 = sandShape(G, bands, o), { top, sy, seam, X, a, base, u, w } = S2, hw = w / 2, NS = SEAM_N;
+  const ox = hash01(o.i, 1) * G.T, oy = hash01(o.i, 2) * G.T;
+  const upper = (B, n) => (B === top ? sy(X(n)) : seam(B.b, n)), lower = (bi, n) => (bi === 0 ? -base : seam(bands[bi].a, n));
+  // 1) the sand touches the glass: both wall strips in the band's dark tone, under the glass front
+  ctx.save(); jarOutline(G); ctx.closePath(); ctx.clip();
+  bands.forEach((B, bi) => {
+    ctx.fillStyle = hexA(COLOURS[B.c].dark, 0.5);
+    const yl = upper(B, 0), yr = upper(B, NS), bl = lower(bi, 0), br = lower(bi, NS);
+    ctx.fillRect(-hw - 1, yl, hw - a + 1.5, bl - yl); ctx.fillRect(a - 0.5, yr, hw - a + 1.5, br - yr);
+  });
+  ctx.restore();
+  ctx.save(); sandClip(G); ctx.clip();
+  // 2) bands: grain texture, band depth (light top -> dark bottom), caustic hint, unit seams
+  bands.forEach((B, bi) => {
+    const C = COLOURS[B.c], tex = sandTex(B.c, G.T);
+    ctx.beginPath();
+    if (bi === 0) { ctx.moveTo(X(0), 2); ctx.lineTo(X(NS), 2); } else for (let n = 0; n <= NS; n++) { const y = seam(B.a, n); if (n) ctx.lineTo(X(n), y); else ctx.moveTo(X(n), y); }
+    for (let n = NS; n >= 0; n--) ctx.lineTo(X(n), upper(B, n));
+    ctx.closePath();
+    setPat(tex, ox, oy); ctx.fillStyle = tex.pat; ctx.fill();
+    const yT = B === top ? S2.yTop - S2.h / 3 : -(base + B.b * u), yB = -(base + B.a * u);
+    const gd = ctx.createLinearGradient(0, yT, 0, yB); gd.addColorStop(0, 'rgba(255,255,255,0.06)'); gd.addColorStop(1, 'rgba(0,0,0,0.07)');
+    ctx.fillStyle = gd; ctx.fill();
+    const cx = -a + 0.05 * w, cT = B === top ? sy(cx) : yT;
+    ctx.fillStyle = hexA(C.light, 0.3); ctx.fillRect(cx, cT, 0.02 * w, yB - cT);
+    if (B.b - B.a > 1.05) {                    // unit seams inside a band (VIS-3: countable): 1 px dark a0.5 over 1 px light a0.35
+      ctx.lineWidth = 1;
+      for (const [col, al, dy] of [[C.dark, 0.5, -0.5], [C.light, 0.35, 0.5]]) {
+        ctx.strokeStyle = hexA(col, al); ctx.beginPath();
+        for (let k = B.a + 1; k < B.b - 0.05; k++) { const y = -(base + k * u) + dy; ctx.moveTo(-a, y); ctx.lineTo(a, y); }
+        ctx.stroke();
+      }
+    }
+  });
+  // 3) colour seams: 10 grains of each colour cross the seam, then a 1.5 px line in the upper colour's dark tone
+  for (let bi = 1; bi < bands.length; bi++) {
+    const B = bands[bi], k = B.a, Cu = COLOURS[B.c], Cl = COLOURS[bands[bi - 1].c], off = seamOff(G, o.i, k), h0 = o.i * 97 + k * 13;
+    for (let q = 0; q < 20; q++) {
+      const up = q < 10, f = hash01(h0, q + 50), x = lerp(-a + 2, a - 2, f), n = clampV((x - X(0)) / (X(NS) - X(0)) * NS, 0, NS), n0 = Math.min(NS - 1, Math.floor(n));
+      const ys = -(base + k * u) + lerp(off[n0], off[n0 + 1], n - n0), d = (0.003 + 0.017 * hash01(h0, q + 80)) * w, C = up ? Cl : Cu, tone = hash01(h0, q + 110);
+      ctx.fillStyle = tone < 0.5 ? C.col : tone < 0.75 ? C.light : C.dark;
+      ctx.beginPath(); ctx.arc(x, ys + (up ? -d : d), (0.012 + 0.006 * hash01(h0, q + 140)) * w, 0, TAU); ctx.fill();
+    }
+    ctx.strokeStyle = hexA(Cu.dark, 0.55); ctx.lineWidth = 1.5; ctx.beginPath();
+    for (let n = 0; n <= NS; n++) { const y = seam(k, n); if (n) ctx.lineTo(X(n), y); else ctx.moveTo(X(n), y); }
+    ctx.stroke();
+  }
+  // 4) the top surface: a light band along the mound + a soft dark line where the sand meets each wall
+  const Ct = COLOURS[top.c], botTop = bands.length > 1 || top.a > 0 ? (n) => seam(top.a, n) : () => -base;
+  ctx.fillStyle = hexA(Ct.light, 0.6); ctx.beginPath();
+  for (let n = 0; n <= NS; n++) { const y = sy(X(n)); if (n) ctx.lineTo(X(n), y); else ctx.moveTo(X(n), y); }
+  for (let n = NS; n >= 0; n--) ctx.lineTo(X(n), Math.min(sy(X(n)) + 0.035 * w, botTop(n)));
+  ctx.closePath(); ctx.fill();
+  // 5) cylinder shading over all the sand (the grain is in the painted tiles)
+  ctx.beginPath(); ctx.moveTo(X(0), 2); ctx.lineTo(X(NS), 2);
+  for (let n = NS; n >= 0; n--) ctx.lineTo(X(n), sy(X(n)));
+  ctx.closePath();
+  ctx.fillStyle = cylGrad(G); ctx.fill();
+  ctx.strokeStyle = 'rgba(40,25,10,0.25)'; ctx.lineWidth = 1; ctx.beginPath();
+  ctx.moveTo(-a + 0.5, sy(-a)); ctx.lineTo(-a + 0.5, -base); ctx.moveTo(a - 0.5, sy(a)); ctx.lineTo(a - 0.5, -base); ctx.stroke();
+  ctx.restore();
+}
+// Settled sand of one jar as a sprite (keyed by contents); drawn live only while it pours, receives or settles.
+function sandSprite(G, i, contents, bands, o) {
+  const key = contents, e = VC.sand[i];
+  if (e && e.key === key) return e.s;
+  const pw = G.w + 8, ph = G.yS + 8;
+  const s = sprite(pw, ph, pw / 2, G.yS + 4, () => paintSand(G, bands, o), e && e.s);
+  VC.sand[i] = { key, s }; return s;
+}
+
+// --- glass: a back (code tint, TODO-VISUAL ART) and a painted front sprite per (W, cap) ---
+function paintGlassBack(G) { jarOutline(G); ctx.closePath(); ctx.fillStyle = 'rgba(225,242,248,0.10)'; ctx.fill(); }
+function glassSprites(G) {
+  const k = G.w + ':' + G.cap; let s = VC.glass.get(k); if (s) return s;
+  const pw = G.w + 8, ph = G.H + 8;
+  s = { back: sprite(pw, ph, pw / 2, G.H + 4, () => paintGlassBack(G)), front: sprite(pw, ph, pw / 2, G.H + 4, () => paintGlassFront(G)) };
+  VC.glass.set(k, s); return s;
+}
+function silSprite(G) {                        // the jar's silhouette, pre-blurred (the lifted jar's shadow)
+  const k = G.w + ':' + G.cap; let s = VC.sil.get(k); if (s) return s;
+  const pad = 12, pw = G.w + 2 * pad, ph = G.H + 2 * pad, blur = 'filter' in ctx;
+  s = sprite(pw, ph, pw / 2, G.H + pad, () => {
+    const shape = (dx, dy) => { ctx.save(); ctx.translate(dx, dy); jarOutline(G); ctx.closePath(); ctx.fill(); rrect(-0.44 * G.w, -G.H, 0.88 * G.w, 0.08 * G.w, 0.04 * G.w); ctx.fill(); ctx.restore(); };
+    ctx.fillStyle = '#3C2810';
+    if (blur) { ctx.filter = 'blur(' + (3 * DPR) + 'px)'; shape(0, 0); ctx.filter = 'none'; }
+    else { ctx.globalAlpha = 0.16; for (let q = 0; q < 12; q++) shape(Math.cos(q * TAU / 12) * 3, Math.sin(q * TAU / 12) * 3); ctx.globalAlpha = 0.5; shape(0, 0); ctx.globalAlpha = 1; }
+  });
+  VC.sil.set(k, s); return s;
+}
+
+// --- the souvenir: painted cork, twine with a bow, shell tag (sprites per W); the tag string and the timeline stay code ---
+// un (0..1, VIS-33): an undo is taking the seal off: twine and tag fade where they hang, the cork lifts 0.6W and fades.
+const UNSEAL_T = 0.2;
+function drawSeal(G, s, i, un) {               // cork + twine + shell tag; s = seconds since the seal began (>= 1 settled)
+  if (s <= 0) return;
+  const w = G.w, yS = G.yS, mouthY = -G.H + 0.03 * w, a0 = ctx.globalAlpha, off = un !== undefined;
+  if (s >= 0.16) {
+    if (off) ctx.globalAlpha = a0 * (1 - clamp01(un / 0.6));
+    blit(twineSprite(G));
+    // the shell tag, swinging in from -40 deg (damped spring), resting at 8 deg; its bottom stays above the top unit line
+    const tau = s - 0.16, ang = (8 + (-48) * Math.exp(-tau * 7) * Math.cos(tau * TAU / 0.32)) * Math.PI / 180;
+    const bx = 0.3 * w, by = -(yS + 0.07 * w), hx = 0.47 * w, hy = -(yS + 0.085 * w);
+    ctx.strokeStyle = '#B8A27A'; ctx.lineWidth = Math.max(1, 0.012 * w); ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(bx + 0.02 * w, by + 0.005 * w); ctx.quadraticCurveTo((bx + hx) / 2 + 0.01 * w, by + 0.06 * w, hx, hy + 0.004 * w); ctx.stroke();
+    ctx.save(); ctx.translate(hx, hy); ctx.rotate(-ang); blit(tagSprite(G)); ctx.restore();
+    ctx.globalAlpha = a0;
+  }
+  // VIS-8: the cork waits until the stream's last grains have landed (s ~0.1 after the hit-stop), then fades and scales in
+  // while it drops from 0.7W above (easeInQuad) to land at s = 0.16 as before, then squashes on impact
+  if (s < 0.08) return;
+  let drop = 0, sx = 1, sy = 1, al = 1;
+  if (off) { drop = -0.6 * w * easeOut(un); al = 1 - un * un; }
+  else if (s < 0.16) { const k = (s - 0.08) / 0.08; drop = -0.7 * w * (1 - k * k); al = clamp01(k / 0.4); sx = sy = 0.6 + 0.4 * al; }
+  else if (s < 0.24) { const k = 1 - (s - 0.16) / 0.08; sx = 1 + 0.15 * k; sy = 1 - 0.15 * k; }
+  const wt = S.state === 'win' ? S.ovT - 0.12 - 0.07 * i : -1, wig = wt > 0 ? 0.07 * Math.sin(wt * TAU / 0.4) * Math.max(0, 1 - wt / 1.4) : 0;   // win: corks wiggle +-4 deg
+  ctx.save(); ctx.translate(0, mouthY + drop); ctx.scale(sx, sy); if (wig) ctx.rotate(wig); if (al < 1) ctx.globalAlpha *= al; blit(corkSprite(G)); ctx.restore();
+}
+// VIS-33: while an undo takes a seal off, the board icon drains with it and its little cork lifts and fades.
+function unsealK(c) { const U = VIS.unseal; return U && U.c === c ? clamp01(U.t / UNSEAL_T) : -1; }
+function boardCork(c) { const k = unsealK(c); return k < 0 ? 0 : 1 - k; }
+
+function jarPose(L, i) {
+  const J = L.jars[i], w = J.w, A = S.anim;
+  if (A && !A.undo && A.a === i) { const P = pourPose(A, animPhase(A), L); return { x: P.x, bottom: P.bottom, rot: P.rot, sx: 1, sy: 1 }; }
+  let x = J.cx, rot = 0, sy = 1, bottom = J.bottom - 0.30 * w * VIS.lift[i];
+  if (S.sel === i) rot = (J.cx < W / 2 ? 1 : -1) * 0.105 * clamp01(VIS.lift[i]);       // 6 deg toward the screen centre
+  const d = dragOff(i);                        // dragged: follows the finger and sways; released: glides home
+  if (d) { x += d.x; bottom += d.y; rot = d.hold ? d.rot : rot + d.rot; }
+  if (S.shake[i] > 0) { const k = clamp01(S.shake[i] / 0.24); x += Math.sin((1 - k) * 3 * TAU) * 0.06 * w * k; }
+  if (VIS.settle[i] < 0.12) sy *= 0.97 + 0.03 * (VIS.settle[i] / 0.12);
+  if (S.sealT[i] > 0.16 && S.sealT[i] < 0.24) sy *= 0.97 + 0.03 * ((S.sealT[i] - 0.16) / 0.08);
+  if (S.state === 'win' && S.jars[i].length) {
+    const bt = S.ovT - 0.12 - 0.07 * i;
+    if (bt > 0 && bt < 0.22) sy *= bt < 0.07 ? lerp(1, 0.88, bt / 0.07) : bt < 0.15 ? lerp(0.88, 1.10, (bt - 0.07) / 0.08) : lerp(1.10, 1, (bt - 0.15) / 0.07);   // VIS-4
+  }
+  const ek = enterK(i);
+  return { x, bottom: ek < 1 ? bottom - (1 - easeOutCubic(ek)) * enterDrop(L, J) : bottom, rot, sx: 2 - sy, sy };
+}
+function jarSpace(P, G) {
+  ctx.translate(P.x, P.bottom);
+  if (P.rot) { ctx.translate(0, -G.H / 2); ctx.rotate(P.rot); ctx.translate(0, G.H / 2); }
+  if (P.sx !== 1 || P.sy !== 1) ctx.scale(P.sx, P.sy);
+}
+// o: { contents, partial, recv, slope, i, sel, legal, sealT, settle }
+function drawJar(J, P, o) {
+  const G = J.G, w = G.w, rimTop = -G.H, GS = glassSprites(G);
+  ctx.save(); jarSpace(P, G);
+  blit(GS.back);
+  const bands = sandBands(o.contents, o.partial);
+  let sh = null;
+  if (bands.length) {
+    const h = (o.recv ? 0.08 : 0.03 + 0.05 * (1 - easeOut(clamp01(o.settle / 0.16)))) * w;
+    const so = { i: o.i, h, slope: o.slope || 0 };
+    if (o.partial || o.slope || o.settle < 0.16) paintSand(G, bands, so); else blit(sandSprite(G, o.i, o.contents, bands, so));
+    sh = sandShape(G, bands, so);
+    const a = G.iw / 2;
+    bands.forEach((B) => {                     // sun sparkles: alpha twinkle only, drawn live over the cached sand
+      if (B.c !== 'F') return;
+      const tex = sandTex('F', G.T); if (!tex.sparks.length) return;
+      const yT = B === sh.top ? sh.yTop - sh.h / 3 + 0.05 * w : -(G.base + B.b * G.u) + 0.035 * w;
+      sunSparkles(tex, hash01(o.i, 1) * G.T, hash01(o.i, 2) * G.T, -a + 0.05 * w, yT, a - 0.05 * w, -(G.base + B.a * G.u) - 0.03 * w);
+    });
+    const top = sh.top, yb = top.a > 0 ? -(G.base + top.a * G.u) : -G.base;
+    if (o.sel) {                               // the top band brightens on a 1.2 s cycle
+      ctx.fillStyle = `rgba(255,255,255,${0.05 + 0.05 * Math.sin(S.t * TAU / 1.2)})`; ctx.beginPath();
+      for (let n = 1; n < SEAM_N; n++) { const x = sh.X(n); if (n > 1) ctx.lineTo(x, sh.sy(x)); else ctx.moveTo(x, sh.sy(x)); }
+      ctx.lineTo(a, yb); ctx.lineTo(-a, yb); ctx.closePath(); ctx.fill();
+    }
+  }
+  blit(GS.front);
+  {                                            // the main streak's core brightens to a0.6 only where no sand is behind it
+    const ys = sh ? sh.sy(-0.3 * w) : -G.base, y0 = -(G.yS - 0.03 * w), y1 = -(G.base + 0.06 * w);
+    if (ys > y0 + 1) {
+      ctx.fillStyle = cachedGrad('core' + G.cap, () => { const q = ctx.createLinearGradient(0, y0, 0, y1); q.addColorStop(0, 'rgba(255,255,255,0)'); q.addColorStop(0.4, 'rgba(255,255,255,0.385)'); q.addColorStop(1, 'rgba(255,255,255,0)'); return q; });
+      ctx.fillRect(-0.3075 * w, y0, 0.015 * w, Math.min(ys, y1) - y0);
+    }
+  }
+  const rim = () => rrect(-0.44 * w, rimTop, 0.88 * w, 0.08 * w, 0.04 * w);
+  if (o.sel) selOutline(G, 1);
+  if (o.legal) {                              // rule help: legal targets get a white glint on the rim
+    const k = 0.5 + 0.5 * Math.sin(S.t * 5);
+    rim(); ctx.strokeStyle = `rgba(255,255,255,${0.35 + 0.25 * k})`; ctx.lineWidth = 3; ctx.stroke();
+    star(-0.32 * w, rimTop + 0.02 * w, 0.09 * w * (0.7 + 0.3 * k), '#FFFFFF', 0.8);
+  }
+  if (S.shake[o.i] > 0) { rim(); ctx.strokeStyle = `rgba(217,83,79,${0.6 * clamp01(S.shake[o.i] / 0.24)})`; ctx.lineWidth = 3; ctx.stroke(); }
+  if (o.unseal >= 0) drawSeal(G, 1, o.i, o.unseal);
+  if (o.sealT > 0) {
+    drawSeal(G, o.sealT, o.i);
+    if (o.sealT > 0.16 && o.sealT < 0.46) {   // glint sweeps across the glass
+      const k = (o.sealT - 0.16) / 0.3, x = lerp(-0.9 * w, 0.9 * w, k);
+      ctx.save(); jarOutline(G); ctx.closePath(); ctx.clip();
+      ctx.fillStyle = `rgba(255,255,255,${0.5 * Math.sin(k * Math.PI)})`; ctx.beginPath();
+      ctx.moveTo(x - 0.1 * w, 0); ctx.lineTo(x + 0.08 * w, 0); ctx.lineTo(x + 0.38 * w, -G.H); ctx.lineTo(x + 0.2 * w, -G.H); ctx.closePath(); ctx.fill(); ctx.restore();
+    }
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 1.2;          // the mouth's front arc, over the cork's base
+  ctx.beginPath(); ctx.ellipse(0, rimTop + 0.03 * w, 0.38 * w, 0.03 * w, 0, 0.12, Math.PI - 0.12); ctx.stroke();
+  ctx.restore();
+}
+function selOutline(G, a) {                     // the selection outline (also the drop-target outline of a drag, at a = 0.75)
+  const w = G.w;
+  ctx.save(); if (a < 1) ctx.globalAlpha *= a; ctx.shadowColor = '#FFF3B0'; ctx.shadowBlur = 14; ctx.strokeStyle = '#FFF3B0'; ctx.lineWidth = 2;
+  jarOutline(G); ctx.stroke(); rrect(-0.44 * w, -G.H, 0.88 * w, 0.08 * w, 0.04 * w); ctx.stroke(); ctx.restore();
+}
+// Source jar pose while pouring (VIS-1/2). The bible's move (slide toward the target, rise, tilt 38 deg) is solved once per pair
+// and layout by pourPlan: the tilted outline must stay above every other jar of its row (0.05W over the rim), under the step /
+// counter above it and on screen; it trades slide first, then lift, then tilt angle (down to 22 deg) to get there.
+// Cross-row pours aim the lip at the gap between top-row jars (pourRoute), so the stream never crosses an uninvolved jar.
+const POUR_ROT = 0.663;
+function jarPoly(G, x, bottom, rot) {          // the jar's outline at a pose (rotation about the jar's centre), screen space
+  const w = G.w, c = Math.cos(rot), s = Math.sin(rot), cy = bottom - G.H / 2, h2 = G.H / 2;
+  return [[-0.5 * w, h2], [0.5 * w, h2], [0.5 * w, h2 - G.yS], [0.44 * w, -h2], [-0.44 * w, -h2], [-0.5 * w, h2 - G.yS]]
+    .map(([px, py]) => [x + px * c - py * s, cy + px * s + py * c]);
+}
+function slabMaxY(poly, x0, x1) {              // lowest point (max y) of a convex polygon inside the slab x0..x1 (-Infinity if none)
+  let m = -Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const [ax, ay] = poly[i], [bx, by] = poly[(i + 1) % poly.length];
+    if (ax >= x0 && ax <= x1 && ay > m) m = ay;
+    if ((ax - x0) * (bx - x0) < 0) m = Math.max(m, ay + (by - ay) * (x0 - ax) / (bx - ax));
+    if ((ax - x1) * (bx - x1) < 0) m = Math.max(m, ay + (by - ay) * (x1 - ax) / (bx - ax));
+  }
+  return m;
+}
+const stepBottom = (L) => L.rowInfo[0].bottom + 0.165 * L.w;   // underside of the top row's step (paintStep: top 0.045W + riser 0.12W)
+function pourRoute(L, a, b) {                  // 'row' | 'down' | 'up'; cross-row: gx = the gap between top-row jars the stream uses
+  const Ja = L.jars[a], Jb = L.jars[b];
+  if (Ja.row === Jb.row) return { kind: 'row' };
+  const down = Ja.row < Jb.row, top = down ? Ja : Jb, other = down ? Jb : Ja, R0 = L.rowInfo[0], slot = top.hit.w;
+  let side = Math.sign(other.cx - top.cx); if (Math.abs(other.cx - top.cx) < 0.25 * slot) side = top.cx < W / 2 ? 1 : -1;
+  let gx = top.cx + side * slot / 2;           // down: the gap beside the source, on the target's side
+  if (!down) {                                 // up: of the gaps from the target toward the source, the one nearest the source
+    const lo = Math.min(gx, Ja.cx), hi = Math.max(gx, Ja.cx);
+    for (let x = R0.x0; x <= R0.x1 + 1; x += slot) if (x >= lo - 1 && x <= hi + 1 && Math.abs(x - Ja.cx) < Math.abs(gx - Ja.cx)) gx = x;
+  }
+  gx = clampV(gx, 6 + 0.06 * top.w, W - 6 - 0.06 * top.w);
+  return { kind: down ? 'down' : 'up', gx, side };
+}
+function pourPlan(L, a, b) {
+  const cache = L.pp || (L.pp = new Map()), key = a * 64 + b; let P = cache.get(key); if (P) return P;
+  const Ja = L.jars[a], Jb = L.jars[b], w = Ja.w, G = Ja.G, R = pourRoute(L, a, b);
+  let dir = R.kind === 'row' ? Math.sign(Jb.cx - Ja.cx) : Math.sign(R.gx - Ja.cx);
+  if (!dir) dir = Ja.cx < W / 2 ? 1 : -1;
+  const others = L.jars.filter((K) => K !== Ja && K.row === Ja.row);
+  const ceil = L.rows > 1 && Ja.row > 0 ? stepBottom(L) + 0.03 * w : L.port ? L.nell.counterY + 0.02 * H + 4 : L.aH + 4;
+  const xMin = L.port ? 4 : L.nell.panelR + 6, xMax = L.port ? W - 4 : L.restartBtn.x - 4;
+  const viol = (poly) => {                     // overlap with row neighbours (px) for a pose
+    let v = 0;
+    for (const K of others) { const y = slabMaxY(poly, K.cx - 0.48 * K.w, K.cx + 0.48 * K.w); if (y > -1e8) v = Math.max(v, y - (K.bottom - K.G.H - 0.05 * K.w)); }
+    return v;
+  };
+  let best = null;
+  for (let rot = POUR_ROT; rot > 0.25; rot -= 0.04) {
+    const r = dir * rot, c = Math.cos(rot), s = Math.sin(rot);
+    const s0 = R.kind === 'row' ? clampV(0.25 * (Jb.cx - Ja.cx), -0.5 * w, 0.5 * w) : R.gx - Ja.cx - dir * (0.42 * w * c + G.H / 2 * s);
+    for (let k = -30; k <= 12; k++) {        // slides around the wanted one, then around no slide at all
+      const slide = k <= 12 && k >= -12 ? s0 + k * 0.06 * w : (k + 21) * 0.06 * w, x = Ja.cx + slide;
+      const p0 = jarPoly(G, x, Ja.bottom, r);
+      let minX = 1e9, maxX = -1e9, minY = 1e9;
+      for (const [px, py] of p0) { minX = Math.min(minX, px); maxX = Math.max(maxX, px); minY = Math.min(minY, py); }
+      const lipY = Ja.bottom - G.H / 2 + 0.42 * w * s - G.H / 2 * c, rimY = Ja.bottom - G.H - 0.04 * w;
+      const need = Math.max(0.12 * w, viol(p0), lipY - rimY), room = minY - ceil;   // lift needed (neighbours, lip over the rims) / allowed (ceiling)
+      const lift = Math.max(need, Math.min(0.55 * w, room));
+      let v = Math.max(0, lift - room) + Math.max(0, xMin - minX, maxX - xMax);
+      for (const m of [0.35, 0.7]) v += Math.max(0, viol(jarPoly(G, Ja.cx + slide * m, Ja.bottom - lift * Math.min(1, 1.3 * m), r * m)));
+      const score = 100 * v / w + 6 * (POUR_ROT - rot) + Math.abs(slide - s0) / w + 0.3 * Math.abs(lift - 0.55 * w) / w;
+      if (!best || score < best.score) best = { score, v, slide, lift, rot: r, dir, R };
+    }
+  }
+  cache.set(key, best); return best;
+}
+// VIS-30: a pour started by dropping a dragged jar on its target pours from there: the jar glides from the drop pose
+// (A.drop.from) straight to a pose over the target (dropPlan: tilted toward it, the lip just over its mouth, raised until it
+// clears the other jars on the target's shelf, kept on screen), pours, then glides home. The stream is a short fall into the mouth.
+function dropPlan(L, a, b, from) {
+  const Ja = L.jars[a], Jb = L.jars[b], G = Ja.G, w = Ja.w;
+  const xMin = L.port ? 4 : L.nell.panelR + 6, xMax = L.port ? W - 4 : L.restartBtn.x - 4, yMin = L.aH + 4;
+  const others = L.jars.filter((K) => K !== Ja && K.row === Jb.row);   // the target's shelf; a jar of another shelf stays behind it
+  const pose = (dir, lift) => {                // lip at (Jb.cx - dir 0.06W, rim - lift) -> jar centre x, bottom
+    const rot = dir * POUR_ROT, c = Math.cos(rot), s = Math.sin(rot), lx = dir * 0.42 * w, ly = -G.H / 2;
+    const lipX = Jb.cx - dir * 0.06 * Jb.w, lipY = Jb.bottom - Jb.G.H - lift;
+    return { x: lipX - (lx * c - ly * s), bottom: lipY - (lx * s + ly * c) + G.H / 2, rot, dir };
+  };
+  const bounds = (P) => { let x0 = 1e9, x1 = -1e9, y0 = 1e9; for (const [px, py] of jarPoly(G, P.x, P.bottom, P.rot)) { x0 = Math.min(x0, px); x1 = Math.max(x1, px); y0 = Math.min(y0, py); } return { x0, x1, y0 }; };
+  const viol = (P) => {                        // how far the tilted jar dips into any other jar (0.05W over its rim; target 0)
+    const poly = jarPoly(G, P.x, P.bottom, P.rot); let v = 0;
+    for (const K of others) { const y = slabMaxY(poly, K.cx - 0.46 * K.w, K.cx + 0.46 * K.w); if (y > -1e8) v = Math.max(v, y - (K.bottom - K.G.H - (K === Jb ? 0 : 0.05 * K.w))); }
+    return v;
+  };
+  const solve = (dir) => {
+    let lift = 0.12 * w, P = pose(dir, lift);
+    for (let q = 0; q < 6; q++) { const v = viol(P); if (v <= 0.5) break; lift += v; P = pose(dir, lift); }
+    const B = bounds(P);
+    if (B.y0 < yMin) { lift -= yMin - B.y0; P = pose(dir, lift); }          // stays below the awning (may then touch a jar)
+    const off = Math.max(0, xMin - B.x0, B.x1 - xMax);
+    return { P, off, B };
+  };
+  // tilt toward the target from the side the jar was dropped on (the source's side when dropped dead centre)
+  let dir = Math.abs(from.x - Jb.cx) > 0.15 * w ? Math.sign(Jb.cx - from.x) : Math.sign(Jb.cx - Ja.cx) || (Jb.cx < W / 2 ? -1 : 1);
+  let R = solve(dir);
+  if (R.off > 0) { const R2 = solve(-dir); if (R2.off < R.off) { R = R2; dir = -dir; } }
+  const P = R.P, B = R.B;
+  if (B.x0 < xMin) P.x += xMin - B.x0; else if (B.x1 > xMax) P.x -= B.x1 - xMax;   // last resort: slide on screen
+  return { from, x: P.x, bottom: P.bottom, rot: P.rot, dir };
+}
+function pourPose(A, ph, L) {
+  if (A.drop) {
+    const D = A.drop, Ja = L.jars[A.a], w = Ja.w, G = Ja.G, out = A.t < ph.T.t1, m = ph.move;
+    const B = out ? D.from : { x: Ja.cx, bottom: Ja.bottom - 0.30 * w * clamp01(VIS.lift[A.a] || 0), rot: 0 }, x = lerp(B.x, D.x, m), bottom = lerp(B.bottom, D.bottom, m);
+    const rot = lerp(B.rot, D.rot, m), c = Math.cos(rot), s = Math.sin(rot), lx = D.dir * 0.42 * w, ly = -G.H / 2, cy = bottom - G.H / 2;
+    return { x, bottom, rot, dir: D.dir, lip: { x: x + lx * c - ly * s, y: cy + lx * s + ly * c } };
+  }
+  const Ja = L.jars[A.a], w = Ja.w, G = Ja.G, P = pourPlan(L, A.a, A.b), m = ph.move, d = dragOff(A.a);   // d: a dropped jar glides into the pour
+  const x = Ja.cx + P.slide * m + (d ? d.x : 0);
+  const bottom = Ja.bottom - lerp(0.30 * w * clamp01(VIS.lift[A.a] || 0), P.lift, Math.min(1, 1.3 * m)) + (d ? d.y : 0);
+  const rot = P.rot * m + (d ? d.rot : 0), c = Math.cos(rot), s = Math.sin(rot), lx = P.dir * 0.42 * w, ly = -G.H / 2, cy = bottom - G.H / 2;
+  return { x, bottom, rot, dir: P.dir, lip: { x: x + lx * c - ly * s, y: cy + lx * s + ly * c } };
+}
+// The stream: one or more cubic segments (t is shared out by length). Same row: a low arc that leaves the lip about level and
+// drops into the mouth (VIS-15). Down: over into the gap beside the source, down it, across the gap between rows, into the mouth.
+// Up: across the row gap to the gap beside the target, up it, over into the mouth. Undo flies the same routes from the mouth.
+function seg(P0, C1, C2, P3) { return { P0, C1, C2, P3 }; }
+function pathOf(segs) {
+  const len = segs.map((g) => (Math.hypot(g.C1.x - g.P0.x, g.C1.y - g.P0.y) + Math.hypot(g.C2.x - g.C1.x, g.C2.y - g.C1.y) + Math.hypot(g.P3.x - g.C2.x, g.P3.y - g.C2.y) + Math.hypot(g.P3.x - g.P0.x, g.P3.y - g.P0.y)) / 2 + 1e-3);
+  const tot = len.reduce((s, x) => s + x, 0), cum = [0]; len.forEach((l, i) => cum.push(cum[i] + l / tot));
+  return { segs, cum, P0: segs[0].P0, P3: segs[segs.length - 1].P3 };
+}
+function streamCurve(A, ph, L) {
+  const Ja = L.jars[A.a], Jb = L.jars[A.b], w = Ja.w, R = pourRoute(L, A.a, A.b);
+  const mouthA = { x: Ja.cx, y: Ja.bottom - Ja.G.H };
+  const P0 = A.undo ? mouthA : pourPose(A, ph, L).lip;
+  const P3 = { x: Jb.cx, y: Jb.bottom - Jb.G.H + 0.02 * Jb.w };
+  if (A.drop && !A.undo) {                     // VIS-30: from a pose over the target: a short spill off the lip into the mouth
+    const d = A.drop.dir, y = Math.min(P0.y, P3.y) - 0.06 * w;
+    return pathOf([seg(P0, { x: P0.x + d * 0.08 * w, y }, { x: P3.x, y: lerp(y, P3.y, 0.4) }, P3)]);
+  }
+  if (R.kind === 'row') {
+    const rim = Math.min(Ja.bottom - Ja.G.H, P3.y), floor = L.rows > 1 && Ja.row > 0 ? stepBottom(L) + 0.08 * w : -1e9;
+    if (A.undo) { const y = Math.max(floor, rim - 0.4 * w); return pathOf([seg(P0, { x: P0.x, y }, { x: P3.x, y }, P3)]); }
+    const y = Math.max(floor, Math.min(P0.y - 0.08 * w, rim - 0.3 * w));
+    return pathOf([seg(P0, { x: lerp(P0.x, P3.x, 0.4), y }, { x: P3.x, y }, P3)]);
+  }
+  const yRimTop = L.rowInfo[0].bottom - L.G.H, yRimBot = L.rowInfo[1].bottom - L.G.H, yGap = (yRimBot + stepBottom(L)) / 2, gx = R.gx;
+  if (R.kind === 'down') {
+    const Aq = { x: gx, y: yRimTop + 0.1 * w }, Bq = { x: gx, y: yGap - 0.1 * w };
+    const up = Math.min(P0.y, yRimTop) - (A.undo ? 0.35 : 0.2) * w;
+    return pathOf([
+      seg(P0, { x: A.undo ? P0.x : lerp(P0.x, gx, 0.6), y: up }, { x: gx, y: up }, Aq),
+      seg(Aq, { x: gx, y: lerp(Aq.y, Bq.y, 1 / 3) }, { x: gx, y: lerp(Aq.y, Bq.y, 2 / 3) }, Bq),
+      seg(Bq, { x: gx, y: yGap }, { x: P3.x, y: yGap }, P3),
+    ]);
+  }
+  const Aq = { x: gx, y: yRimTop - 0.12 * w }, top = Aq.y - 0.3 * w;   // 'up'
+  const start = A.undo ? [seg(P0, { x: P0.x, y: lerp(P0.y, yGap, 0.66) }, { x: P0.x, y: yGap }, { x: lerp(P0.x, gx, 0.25), y: yGap })] : [];
+  const Q = start.length ? start[0].P3 : P0;
+  return pathOf([...start,
+    seg(Q, { x: gx, y: Q.y }, { x: gx, y: stepBottom(L) }, Aq),
+    seg(Aq, { x: gx, y: top }, { x: P3.x, y: top }, P3),
+  ]);
+}
+function segAt(c, t) {                         // -> [segment, local t]
+  if (!c.segs) return [c, t];
+  const n = c.segs.length; let i = 0; while (i < n - 1 && t > c.cum[i + 1]) i++;
+  return [c.segs[i], clamp01((t - c.cum[i]) / (c.cum[i + 1] - c.cum[i]))];
+}
+function bez(c, t) {
+  [c, t] = segAt(c, t);
+  const s = 1 - t, a = s * s * s, b = 3 * s * s * t, d = 3 * s * t * t, e = t * t * t;
+  return { x: a * c.P0.x + b * c.C1.x + d * c.C2.x + e * c.P3.x, y: a * c.P0.y + b * c.C1.y + d * c.C2.y + e * c.P3.y };
+}
+function bezN(c, t) {                          // unit normal of the curve at t
+  [c, t] = segAt(c, t);
+  const s = 1 - t;
+  let dx = 3 * s * s * (c.C1.x - c.P0.x) + 6 * s * t * (c.C2.x - c.C1.x) + 3 * t * t * (c.P3.x - c.C2.x);
+  let dy = 3 * s * s * (c.C1.y - c.P0.y) + 6 * s * t * (c.C2.y - c.C1.y) + 3 * t * t * (c.P3.y - c.C2.y);
+  if (Math.abs(dx) + Math.abs(dy) < 1e-6) { dx = c.P3.x - c.P0.x; dy = c.P3.y - c.P0.y; }
+  const l = Math.hypot(dx, dy) || 1; return { x: -dy / l, y: dx / l };
+}
+// The surface (mound top) of the receiving jar, in screen space, after `fill` units.
+function landY(Jb, fill) { return Jb.bottom - (Jb.G.base + fill * Jb.G.u) - 0.08 * Jb.w / 3; }
+function drawPourStream(A, ph, L) {
+  if (ph.st <= 0) return;
+  const Jb = L.jars[A.b], C = COLOURS[A.c], w = L.jars[A.a].w, cv2 = streamCurve(A, ph, L), tex = sandTex(A.c, L.jars[A.a].G.T);
+  const s1 = clamp01(ph.st / 0.08), s0 = clamp01((ph.st - ph.T.ts) / ph.T.t2);
+  const fill = S.jars[A.b].length - A.k + A.k * ph.p, ySurf = landY(Jb, fill);
+  if (s1 > s0) {                                // ribbon: a translucent halo + a core of real (falling) sand; a wider neck at the lip
+    const N = 22, Lp = [], Rp = [], ks = [];
+    for (let q = 0; q <= N; q++) {
+      const t = lerp(s0, s1, q / N), p = bez(cv2, t), nn = bezN(cv2, t);
+      let hw = w * lerp(0.055, 0.035, t);
+      if (t < 0.15) hw = lerp(0.07 * w, w * lerp(0.055, 0.035, 0.15), easeOut(t / 0.15));
+      Lp.push(p.x + nn.x * hw, p.y + nn.y * hw); Rp.push(p.x - nn.x * hw, p.y - nn.y * hw); ks.push(lerp(0.545, 0.5, t));
+    }
+    const ribbon = (f) => {
+      ctx.beginPath(); ctx.moveTo(lerp(Lp[0], Rp[0], 0.5 - 0.5 * f(0)), lerp(Lp[1], Rp[1], 0.5 - 0.5 * f(0)));
+      for (let q = 1; q <= N; q++) ctx.lineTo(lerp(Lp[2 * q], Rp[2 * q], 0.5 - 0.5 * f(q)), lerp(Lp[2 * q + 1], Rp[2 * q + 1], 0.5 - 0.5 * f(q)));
+      for (let q = N; q >= 0; q--) ctx.lineTo(lerp(Lp[2 * q], Rp[2 * q], 0.5 + 0.5 * f(q)), lerp(Lp[2 * q + 1], Rp[2 * q + 1], 0.5 + 0.5 * f(q)));
+      ctx.closePath();
+    };
+    ctx.fillStyle = hexA(C.col, 0.45); ribbon(() => 1); ctx.fill();
+    setPat(tex, 0, (S.t * 1.6 * w) % (tex.T * 64)); ctx.fillStyle = tex.pat; ribbon((q) => ks[q]); ctx.fill();
+    if (s1 >= 1 && ySurf > cv2.P3.y) {           // the fall inside the jar: a textured column tapering to the surface
+      const x = cv2.P3.x, y0 = cv2.P3.y;
+      ctx.beginPath(); ctx.moveTo(x - 0.0225 * w, y0); ctx.lineTo(x + 0.0225 * w, y0); ctx.lineTo(x + 0.012 * w, ySurf); ctx.lineTo(x - 0.012 * w, ySurf); ctx.closePath(); ctx.fill();
+    }
+  }
+  for (const g of A.grains) {
+    const p = bez(cv2, g.u), nn = bezN(cv2, g.u), j = g.j * 0.035 * w * (0.5 + g.u);
+    ctx.fillStyle = g.tone < 0.4 ? C.col : g.tone < 0.7 ? C.light : C.dark;
+    ctx.beginPath(); ctx.arc(p.x + nn.x * j, p.y + nn.y * j, g.r * w, 0, TAU); ctx.fill();
+  }
+  for (const q of A.puffs) {                     // bounce grains on the landing mound, inside the jar mouth only
+    const k = q.t / 0.18;
+    ctx.globalAlpha = 1 - k * k; ctx.fillStyle = q.tone < 0.5 ? C.light : q.tone < 0.8 ? C.col : C.dark;
+    ctx.beginPath(); ctx.arc(Jb.cx + q.x * Jb.w * (0.35 + 0.65 * k), ySurf - q.h * Jb.w * Math.sin(Math.PI * k), 0.015 * Jb.w, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (!A.undo && ph.p > 0 && ph.p < 1) {         // a few grains slide over the lip
+    const P = pourPose(A, ph, L);
+    for (let q = 0; q < 3; q++) {
+      ctx.fillStyle = q === 0 ? C.light : q === 1 ? C.col : C.dark;
+      ctx.beginPath(); ctx.arc(P.lip.x + P.dir * rand(-0.06, 0.01) * w, P.lip.y + rand(-0.02, 0.03) * w, rand(0.012, 0.02) * w, 0, TAU); ctx.fill();
+    }
+  }
+}
+function radialUnit() {                        // a unit-radius soft shadow; scaled into ellipses
+  return cachedGrad('runit', () => { const g = ctx.createRadialGradient(0, 0, 0, 0, 0, 1); g.addColorStop(0, 'rgba(70,45,20,0.10)'); g.addColorStop(1, 'rgba(70,45,20,0)'); return g; });
+}
+function drawJars(L) {
+  const A = S.anim, ph = A ? animPhase(A) : null;
+  L.jars.forEach((J, i) => {                    // contact shadows at rest (shifted right: light from the upper left) + caustics
+    const w = J.w, lift = (A && !A.undo && A.a === i) ? 1 : Math.max(clamp01(VIS.lift[i]), 1 - enterK(i)), k = 1 - 0.5 * lift, sc = 1 - 0.15 * lift, x = J.cx + 0.04 * w;
+    ctx.save(); ctx.translate(x, J.bottom); ctx.scale(0.55 * w * sc, 0.07 * w); ctx.globalAlpha = k;
+    ctx.fillStyle = radialUnit(); ctx.beginPath(); ctx.arc(0, 0, 1, 0, TAU); ctx.fill(); ctx.restore();
+    ctx.fillStyle = `rgba(60,40,20,${(0.30 * k).toFixed(3)})`; ctx.beginPath(); ctx.ellipse(x, J.bottom, 0.4 * w * sc, 0.025 * w, 0, 0, TAU); ctx.fill();
+    if (S.jars[i].length && lift < 0.5) {      // light through the sand: a coloured caustic on the planks, right of the jar
+      const C = COLOURS[S.jars[i][0]], cx = J.cx + 0.3 * w, cy = J.bottom - 0.004 * w, q = 1 - 2 * lift;
+      ctx.fillStyle = hexA(C.light, (0.18 * q).toFixed(3)); ctx.beginPath(); ctx.ellipse(cx, cy, 0.25 * w, 0.035 * w, 0, 0, TAU); ctx.fill();
+      ctx.strokeStyle = `rgba(255,255,255,${(0.22 * q).toFixed(3)})`; ctx.lineWidth = Math.max(1, 0.012 * w);
+      ctx.beginPath(); ctx.ellipse(cx, cy, 0.2 * w, 0.024 * w, 0, Math.PI * 0.05, Math.PI * 0.85); ctx.stroke();
+    }
+  });
+  let src = -1, sel = -1;
+  const D = VIS.drag, glide = D && D.back && !(A && !A.undo && A.a === D.i) && S.sel !== D.i ? D.i : -1;   // a released jar glides home on top
+  const draw = (i) => {
+    const J = L.jars[i];
+    let contents = S.jars[i], partial = null, recv = false;
+    if (A && i === A.b) { contents = contents.slice(0, contents.length - A.k); partial = { c: A.c, amt: A.k * ph.p }; recv = true; }
+    else if (A && A.undo && i === A.a) partial = { c: A.c, amt: A.k * (1 - ph.p) };
+    const ea = clamp01(enterK(i) * 2.5); if (ea <= 0) return; if (ea < 1) ctx.globalAlpha = ea;
+    drawJar(J, jarPose(L, i), {
+      contents, partial, recv, i, sel: S.sel === i, legal: S.sel >= 0 && S.sel !== i && !A && legalPour(S, S.sel, i) > 0,
+      sealT: jarSealed(S.jars[i], S.cap) ? S.sealT[i] : -1, settle: VIS.settle[i],
+      unseal: VIS.unseal && VIS.unseal.i === i && !jarSealed(S.jars[i], S.cap) ? clamp01(VIS.unseal.t / UNSEAL_T) : -1,
+    });
+    ctx.globalAlpha = 1;
+  };
+  const lifted = (i, P, k) => {                  // the lifted jar's blurred silhouette falls on whatever stands behind it
+    if (k <= 0.02) return;
+    const J = L.jars[i];
+    ctx.save(); ctx.globalAlpha = 0.22 * k; jarSpace({ x: P.x + 0.06 * J.w, bottom: P.bottom + 0.08 * J.w, rot: P.rot, sx: 1, sy: 1 }, J.G); blit(silSprite(J.G)); ctx.restore();
+  };
+  L.jars.forEach((J, i) => {
+    if (A && !A.undo && i === A.a) { src = i; return; }
+    if (S.sel === i) { sel = i; return; }
+    if (i === glide) return;
+    draw(i);
+  });
+  if (glide >= 0) { lifted(glide, jarPose(L, glide), clamp01(VIS.lift[glide])); draw(glide); }
+  if (sel >= 0) { lifted(sel, jarPose(L, sel), clamp01(VIS.lift[sel])); draw(sel); }
+  if (D && !D.back && D.i === sel && D.over >= 0 && D.over !== src) {   // the jar under a dragged jar: outlined over everything,
+    const J = L.jars[D.over];                  // the same for every jar (it never tells whether the pour is legal)
+    ctx.save(); jarSpace(jarPose(L, D.over), J.G); selOutline(J.G, 0.75); ctx.restore();
+  }
+  if (src >= 0) lifted(src, jarPose(L, src), 1);
+  if (A) drawPourStream(A, ph, L);
+  if (src >= 0) {
+    const P = jarPose(L, src), dir = Math.sign(P.rot), slope = Math.abs(P.rot) > 0.52 ? Math.tan(-(P.rot - dir * 0.52)) : 0;
+    drawJar(L.jars[src], P, { contents: S.jars[src], partial: { c: A.c, amt: A.k * (1 - ph.p) }, slope, i: src, sealT: -1, settle: 9 });
+  }
+}
+// ---------- The order board (goal as a scene object): one tiny jar per colour, filled + corked when that colour is sealed ----------
+function levelColours() { return [...new Set(S.cfg.jars.join(''))].sort(); }
+function boardIcons(L) {
+  const B = L.board, cols = B.cols || levelColours(), m = cols.length; if (!m) return [];
+  const rows = B.rows || 1, per = Math.ceil(m / rows);      // VIS-13: icons fill most of the plank's height (one or two rows)
+  const iw = Math.min(rows > 1 ? B.h * 0.86 / (2 * 1.45 + 0.25) : B.h * 0.55, (B.w * 0.84) / (per * 1.22)), ih = iw * 1.45, gap = iw * 0.22;
+  const th = rows * ih + (rows - 1) * 0.25 * iw, y0 = B.y + B.h / 2 - th / 2;
+  return cols.map((c, k) => {
+    const r = Math.floor(k / per), cnt = r < rows - 1 ? per : m - per * (rows - 1), q = k - r * per;
+    const tw = cnt * iw + (cnt - 1) * gap, x0 = B.x + (B.w - tw) / 2;
+    return { c, x: x0 + q * (iw + gap) + iw / 2, bottom: y0 + (r + 1) * ih + r * 0.25 * iw, w: iw, h: ih };
+  });
+}
+function boardFill(c) {
+  const uk = unsealK(c); if (uk >= 0) return 1 - easeOut(uk);
+  for (let i = 0; i < S.jars.length; i++) if (S.jars[i][0] === c && jarSealed(S.jars[i], S.cap)) { const s = S.sealT[i]; return s >= 1 ? 1 : clamp01((s - 0.51) / 0.25); }
+  return 0;
+}
+// ---------- HUD: painted wooden tokens (restart; undo with 3 scoops). No words. ----------
+function pressScale(k) { return VIS.press && VIS.press.k === k && VIS.press.t < 0.08 ? 0.94 : 1; }   // a pressed token dips for 80 ms
+function drawHUD(L, alpha = 1) {             // alpha: the finale fades undo + restart out (they take no input there)
+  if (alpha <= 0) return;
+  const stuck = S.state === 'stuck' && !S.anim, rb = L.restartBtn, ub = L.undoBtn;
+  const active = S.state === 'play' && S.undos > 0 && S.hist.length > 0;
+  let us = 1;
+  if (VIS.jamT > 0.1) {                        // a jam (no pour possible, undos left): a light halo ring pulses round the undo token
+    const k = clamp01((VIS.jamT - 0.1) / 0.4), ph = ((VIS.jamT - 0.1) % 0.9) / 0.9, sc = 1 + 0.07 * ph;
+    const gw = (ub.w + 10) * sc, gh = (ub.h + 10) * sc, x = ub.x + ub.w / 2 - gw / 2, y = ub.y + ub.h / 2 - gh / 2, rr = Math.min(gw, gh) / 2;
+    ctx.save(); ctx.globalAlpha = k * (1 - 0.6 * ph);
+    ctx.shadowColor = '#FFF3B0'; ctx.shadowBlur = 10; ctx.strokeStyle = 'rgba(255,243,176,0.9)'; ctx.lineWidth = 3;
+    rrect(x, y, gw, gh, rr); ctx.stroke(); ctx.restore();
+  }
+  us *= pressScale('undo');
+  woodToken(ub, us, alpha, null, !active);          // the painted token draws the undo arrow, the scoops and the jam nudge
+  let pulse = stuck ? 1.15 + 0.05 * Math.sin(S.t * TAU / 0.9) : 1;
+  if (stuck) { ctx.fillStyle = `rgba(255,243,176,${0.25 + 0.2 * Math.sin(S.t * TAU / 0.9)})`; ctx.beginPath(); ctx.arc(rb.x + rb.w / 2, rb.y + rb.h / 2, rb.w * 0.5 * pulse + 6, 0, TAU); ctx.fill(); }
+  woodToken(rb, pulse * pressScale('restart'), alpha, null);
+}
+// Level 1: a cream glove-hand taps the source, then the target (no text). Stops after the first pour.
+function handMove() {
+  if (S.level !== 1 || S.pours > 0 || S.state !== 'play') return null;
+  const h = S.cfg.hand;
+  if (h) { const m = /^(\d+)>(\d+)$/.exec(h); if (m) return [m[1] - 1, m[2] - 1]; }
+  const b = S.jars.findIndex((j) => !j.length), a = S.jars.findIndex((j, i) => i !== b && legalPour(S, i, b));
+  return a >= 0 && b >= 0 ? [a, b] : null;
+}
+function drawFx() {
+  for (const f of S.fx) {
+    if (f.delay > 0) continue;
+    const k = clamp01(f.life / f.max);
+    if (f.kind === 'spark') { if (f.ol) star(f.x, f.y, f.r * (0.5 + 0.5 * k) * 1.3, f.ol, k); star(f.x, f.y, f.r * (0.5 + 0.5 * k), f.col, k); }
+    else if (f.kind === 'ring') {
+      ctx.globalAlpha = 0.5 * k; ctx.strokeStyle = f.col; ctx.lineWidth = 1.5; const s = 1.2 - 0.35 * k;
+      ctx.beginPath(); ctx.ellipse(f.x, f.y, f.r * s, f.r * s / 6, 0, 0, TAU); ctx.stroke(); ctx.globalAlpha = 1;
+    }
+    else if (f.kind === 'fly') {
+      const q = easeInOutQuad(1 - k), x = lerp(f.x0, f.x1, q), y = lerp(f.y0, f.y1, q) - Math.sin(q * Math.PI) * Math.max(30, 0.25 * Math.hypot(f.x1 - f.x0, f.y1 - f.y0));
+      ctx.fillStyle = 'rgba(255,243,176,0.45)'; ctx.beginPath(); ctx.arc(x, y, f.r * 1.8, 0, TAU); ctx.fill();
+      star(x, y, f.r * 1.6, '#FFF3B0', 1); ctx.fillStyle = f.col; ctx.beginPath(); ctx.arc(x, y, f.r * 0.45, 0, TAU); ctx.fill();
+    } else {
+      ctx.globalAlpha = f.ol ? Math.min(1, 2 * k) : k; ctx.fillStyle = f.col; ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, TAU); ctx.fill();
+      if (f.ol) { ctx.strokeStyle = f.ol; ctx.lineWidth = 1; ctx.stroke(); }
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+// Stuck (bible §7): a cloud over the sun. The scene darkens 18 % (jars, board and buttons are drawn on top and stay bright).
+function drawStuck(L) {
+  if (S.state !== 'stuck' || S.anim) return;
+  const k = clamp01(S.ovT / 0.6), soft = 0.3 * L.w;             // the dim slides in from the left as a cloud shadow, soft edge 0.3W
+  if (k >= 1) { ctx.fillStyle = 'rgba(28,36,58,0.18)'; ctx.fillRect(0, 0, W, H); return; }
+  const x = lerp(-soft, W + soft, easeOutCubic(k));
+  ctx.fillStyle = 'rgba(28,36,58,0.18)'; ctx.fillRect(0, 0, Math.max(0, x - soft), H);
+  const g = ctx.createLinearGradient(x - soft, 0, x, 0); g.addColorStop(0, 'rgba(28,36,58,0.18)'); g.addColorStop(1, 'rgba(28,36,58,0)');
+  ctx.fillStyle = g; ctx.fillRect(x - soft, 0, soft, H);
+}
+// Win: a round wooden "next" token pops in at 900 ms and pulses; tapping anywhere also continues.
+function drawWin(L) {
+  if (S.state !== 'win' || S.anim || S.ovT < 0.9 || isLastLevel()) return;   // the last level shows the finale instead
+  const k = clamp01((S.ovT - 0.9) / 0.18), sc = (k < 1 ? 0.6 + 0.5 * easeOutCubic(k) - 0.1 * k : 1) * (1 + 0.03 * (1 - Math.cos(S.t * TAU / 0.8)));
+  woodToken(L.nextBtn, sc * pressScale('next'), 1, null);
+}
+// Loading screen (until every gameplay page is loaded and decoded; cert: it must clearly read as loading). A sand-coloured
+// screen, a plain line-drawn jar (UI, not game art) that fills with the progress while a thin trickle of sand keeps falling
+// into it, and a 11 px progress bar with a light sweep. Both moving parts run on performance.now(), so the screen visibly
+// moves from the first frame, even at 0 %. No text. Failed files are retried by art/renderer.js; the screen stays until they arrive.
+let artReady = false, loadShown = 0;
+const BOOT_FADE = 0.3;                         // s: the loading screen fades out over the scene; the first jars drop in under it
+function drawLoading() {
+  const p = window.SJ_VISUAL ? window.SJ_VISUAL.progress : 0, now = performance.now() / 1000, ink = '#8A5A33';
+  loadShown += (p - loadShown) * 0.2;
+  ctx.fillStyle = '#EBD9B6'; ctx.fillRect(0, 0, W, H);
+  // the jar: body, shoulder, neck and rim as one outline; sand rises inside it with the progress
+  const s = Math.max(32, Math.min(64, 0.12 * Math.min(W, H))), cx = W / 2, by = 0.56 * H, jw = s, jh = 1.55 * s, nw = 0.56 * s, ny = by - jh;
+  const outline = () => {
+    ctx.beginPath(); ctx.moveTo(cx - nw / 2, ny); ctx.lineTo(cx - nw / 2, ny + 0.12 * s);
+    ctx.quadraticCurveTo(cx - jw / 2, ny + 0.16 * s, cx - jw / 2, ny + 0.32 * s); ctx.lineTo(cx - jw / 2, by - 0.14 * s);
+    ctx.quadraticCurveTo(cx - jw / 2, by, cx - jw / 2 + 0.14 * s, by); ctx.lineTo(cx + jw / 2 - 0.14 * s, by);
+    ctx.quadraticCurveTo(cx + jw / 2, by, cx + jw / 2, by - 0.14 * s); ctx.lineTo(cx + jw / 2, ny + 0.32 * s);
+    ctx.quadraticCurveTo(cx + jw / 2, ny + 0.16 * s, cx + nw / 2, ny + 0.12 * s); ctx.lineTo(cx + nw / 2, ny); ctx.closePath();
+  };
+  const level = by - (0.05 + 0.9 * Math.min(1, loadShown)) * (jh - 0.32 * s);
+  ctx.save(); outline(); ctx.clip();
+  ctx.fillStyle = 'rgba(255,250,236,0.35)'; ctx.fillRect(cx - jw, ny, 2 * jw, jh);
+  ctx.fillStyle = '#D9A35C'; ctx.beginPath(); ctx.moveTo(cx - jw, by + 2); ctx.lineTo(cx - jw, level);
+  ctx.quadraticCurveTo(cx, level - 0.08 * s - 0.03 * s * Math.sin(now * 5), cx + jw, level); ctx.lineTo(cx + jw, by + 2); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // the trickle: a thin falling stream of grains from above the mouth down to the sand (indeterminate motion)
+  ctx.fillStyle = '#C98E45';
+  for (let k = 0; k < 9; k++) {
+    const f = (now * 1.6 + k / 9) % 1, gy = ny - 0.55 * s + f * (level - ny + 0.55 * s), gx = cx + 0.04 * s * Math.sin(k * 2.3 + now * 3);
+    ctx.globalAlpha = Math.min(1, 4 * f, 4 * (1 - f)); ctx.beginPath(); ctx.arc(gx, gy, Math.max(1.6, 0.045 * s), 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  outline(); ctx.strokeStyle = ink; ctx.lineWidth = Math.max(2.5, 0.055 * s); ctx.lineJoin = 'round'; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx - nw / 2 - 0.06 * s, ny); ctx.lineTo(cx + nw / 2 + 0.06 * s, ny); ctx.stroke();   // the rim lip
+  // the bar: dark track, solid fill by progress, a light band sweeping across every 1.3 s
+  const bw = Math.min(240, 0.6 * W), bh = 11, x = (W - bw) / 2, y = by + 0.5 * s;
+  ctx.save(); rrect(x, y, bw, bh, bh / 2); ctx.fillStyle = 'rgba(138,90,51,0.38)'; ctx.fill(); ctx.clip();
+  ctx.fillStyle = ink; ctx.fillRect(x, y, bw * Math.min(1, loadShown), bh);
+  const sw = 0.28 * bw, sx = x - sw + ((now / 1.3) % 1) * (bw + 2 * sw), g = ctx.createLinearGradient(sx - sw / 2, 0, sx + sw / 2, 0);
+  g.addColorStop(0, 'rgba(255,246,224,0)'); g.addColorStop(0.5, 'rgba(255,246,224,0.6)'); g.addColorStop(1, 'rgba(255,246,224,0)');
+  ctx.fillStyle = g; ctx.fillRect(sx - sw / 2, y, sw, bh);
+  ctx.restore();
+}
+// ---------- Finale (cert: tell the player when there is no more content) ----------
+// Winning the last level: after the last jars' celebration the solved jars step aside, the full souvenir board (every colour,
+// all corked; the colours this level did not use fill in) takes the stand, Nell keeps clapping, one short line says the game
+// is complete and a replay token (restart arrow round a "1") starts level 1 again. The win saves { done: true }, so the game
+// reopens on the finale until the replay starts. Visual + input only: the simulation never sees it.
+const FINALE_AT = 1.5, FINALE_IN = 0.5, FINALE_TOKEN = 0.4;   // s after the win: the takeover starts, its length, the token pops in after
+const ALL_COLOURS = Object.keys(COLOURS).sort();
+const isLastLevel = () => S.level >= LEVEL_DATA.length;
+function finaleT() { return S.state === 'win' && isLastLevel() && !S.anim ? S.ovT - FINALE_AT : -1; }   // < 0: no finale (yet)
+const finaleLive = () => finaleT() >= 0;
+const finaleTokenUp = () => finaleT() >= FINALE_IN + FINALE_TOKEN;
+function finaleLayout(L) {
+  const Z = L.zone, ts = Math.round(clampV(0.07 * Math.min(W, H), 22, 44)), tok = Math.round(L.nextBtn.w * 1.12);
+  const head = 1.9 * ts, foot = L.port ? 0 : tok + 0.5 * ts;
+  const bw = Math.max(120, Math.min(0.9 * Z.w, (Z.h - head - foot) / 0.62, 540)), bh = 0.62 * bw;
+  const y0 = Z.y + Math.max(0, (Z.h - head - bh - foot) / 2), cx = Z.x + Z.w / 2, nb = L.nextBtn;
+  const token = L.port ? { x: nb.x + nb.w / 2 - tok / 2, y: nb.y + nb.h / 2 - tok / 2, w: tok, h: tok } : { x: cx - tok / 2, y: y0 + head + bh + 0.5 * ts, w: tok, h: tok };
+  return { ts, cx, titleY: y0 + 0.85 * ts, board: { x: cx - bw / 2, y: y0 + head, w: bw, h: bh, rows: 2, finale: true, cols: ALL_COLOURS }, token };
+}
+function drawFinale(L) {
+  const ft = finaleT(); if (ft < 0) return;
+  const F = finaleLayout(L), k = clamp01(ft / FINALE_IN), e = easeOutCubic(k), used = levelColours();
+  // the big board: grows in, then the colours this level did not use fill in and cork (muted -> full), then soft twinkles
+  F.board.fill = (c) => (used.includes(c) ? 1 : easeOut(clamp01((ft - 0.3) / 0.55)));
+  const B = F.board, sc = 0.86 + 0.14 * e;
+  ctx.save(); ctx.globalAlpha = e; ctx.translate(B.x + B.w / 2, B.y + B.h / 2); ctx.scale(sc, sc); ctx.translate(-(B.x + B.w / 2), -(B.y + B.h / 2));
+  drawBoard({ ...L, board: B });
+  if (k >= 1) boardIcons({ board: B }).forEach((ic, i) => {
+    const ph = (S.t * 0.7 + i * 0.29) % 1; if (ph > 0.3) return;
+    star(ic.x + 0.3 * ic.w, ic.bottom - 0.95 * ic.h, 0.22 * ic.w * Math.sin(ph / 0.3 * Math.PI), '#FFF3B0', 0.9);
+  });
+  ctx.restore();
+  // one short line: the game is complete
+  const ty = F.titleY + 6 * (1 - e), msg = 'All ' + LEVEL_DATA.length + ' done!', size = fitSize(msg, F.ts, 0.9 * L.zone.w, 900);
+  ctx.save(); ctx.globalAlpha = e; text(msg, F.cx, ty, size, '#FFF4DA', 'center', 900); ctx.restore();
+  // the replay token pops in, then breathes like the Next token
+  const tt = ft - FINALE_IN - FINALE_TOKEN; if (tt < 0) return;
+  const kt = clamp01(tt / 0.18), pop = kt < 1 ? 0.6 + 0.5 * easeOutCubic(kt) - 0.1 * kt : 1;
+  replayToken(F.token, pop * (1 + 0.03 * (1 - Math.cos(S.t * TAU / 0.8))) * pressScale('replay'), 1);
+}
+function drawFinaleJarsOut(L) {               // the solved jars rise and fade out once (a snapshot of the jar layer, as at Next)
+  const k = clamp01(finaleT() / (0.7 * FINALE_IN)); if (k >= 1) return;
+  if (!VIS.finShot) VIS.finShot = jarLayerShot();
+  if (VIS.finShot) { ctx.save(); ctx.globalAlpha = 1 - easeOut(k); ctx.drawImage(VIS.finShot, 0, -0.035 * H * easeOut(k), W, H); ctx.restore(); }
+}
+// The replay token (or Space / Enter once it is up): the whole game again from level 1. best stays; the save drops done.
+function replayFromStart() {
+  startLevel(1); persist();
+  if (!S.sim) { VIS.enter = { t: 0 }; VIS.exit = null; VIS.finShot = null; }
+}
+// Reopening a finished game (save.done, or an old save past the last level): the last level, solved, straight on the finale.
+// The solved jars are the level's own colours, one full jar each, in order; no win effects or sounds are replayed.
+function openFinale() {
+  const N = LEVEL_DATA.length; startLevel(N);
+  const jars = [];
+  for (const c of levelColours()) { let n = S.cfg.jars.join('').split(c).length - 1; while (n > 0) { jars.push(c.repeat(Math.min(S.cap, n))); n -= S.cap; } }
+  while (jars.length < S.cfg.jars.length) jars.push('');
+  if (jars.length !== S.cfg.jars.length || !isWin({ cap: S.cap, jars })) return;   // a malformed level: plain start instead
+  Object.assign(S, { jars, state: 'win', stateT: 0, ovT: FINALE_AT, ovFired: true, sealT: jars.map(() => 1) });
+}
+function render() {
+  if (!artReady) { drawLoading(); return; }
+  L = layout();
+  visCaches(); visSync();                     // the boot frames render before the first fxTick
+  drawBackground(L);
+  drawNell(L);
+  drawStuck(L);
+  const fk = finaleLive() ? clamp01(finaleT() / FINALE_IN) : 0;
+  if (fk < 1) { ctx.save(); if (fk > 0) ctx.globalAlpha = 1 - fk; drawBoard(L); ctx.restore(); }   // the hanging board hands over to the big one
+  drawExit();
+  if (fk > 0) drawFinaleJarsOut(L); else { VIS.finShot = null; drawJars(L); }
+  drawFx();
+  drawHUD(L, 1 - fk);
+  drawWin(L);
+  drawFinale(L);
+  drawHand(L);
+  if (VIS.bootFade) {                          // VIS-34: the loading screen crossfades into the scene
+    const a = 1 - easeInOutQuad(clamp01(VIS.bootFade.t / BOOT_FADE));
+    if (a > 0) { ctx.save(); ctx.globalAlpha = a; drawLoading(); ctx.restore(); }
+  }
+  if (DEV) drawDev(L);
+}
+
+// ---------- Dev mode ----------
+function devChips() {
+  const n = LEVEL_DATA.length, per = 10, sz = Math.min(36, (W - 20) / per - 4), rows = Math.ceil(n / per);
+  return LEVEL_DATA.map((_, i) => ({ n: i + 1, x: 10 + (i % per) * (sz + 4), y: H - 34 - (rows - Math.floor(i / per)) * (sz + 4), w: sz, h: sz }));
+}
+function drawDev(L) {
+  const b = L.devBtn;
+  ctx.fillStyle = S.devOpen ? '#ffcf1f' : 'rgba(0,0,0,.35)'; rrect(b.x, b.y, b.w, b.h, 5); ctx.fill();
+  text('DEV', b.x + b.w / 2, b.y + b.h / 2, 11, S.devOpen ? '#000' : '#ffcf1f');
+  if (!S.devOpen) return;
+  devChips().forEach((c) => {
+    ctx.fillStyle = c.n === S.level ? '#ffcf1f' : '#39406a'; ctx.fillRect(c.x, c.y, c.w, c.h); text(String(c.n), c.x + c.w / 2, c.y + c.h / 2, c.w * 0.45);
+  });
+}
+function devTap(x, y) {
+  if (!DEV) return false;
+  if (inRect(layout().devBtn, x, y)) { S.devOpen = !S.devOpen; return true; }
+  if (!S.devOpen) return false;
+  const c = devChips().find((r) => inRect(r, x, y));
+  if (c) { startLevel(c.n); S.devOpen = false; return true; }
+  return false;
+}
+
+// ---------- Input (touch, mouse, keyboard) ----------
+// VIS-14: the next level's jars drop onto the shelves (280 ms each, 30 ms stagger, easeOutCubic, fading in); input stays live
+// VIS-31: the solved jars leave first (a snapshot of the old jar layer fades and rises for EXIT_T), the new ones start
+// ENTER_LEAD later. Each row falls only through the free wall above it: the top row from 0.22H, a lower row from just under
+// the step above it (never through the other row's jars), and the lower row starts a beat after the top one.
+const EXIT_T = 0.16, ENTER_LEAD = 0.1;
+function nextLevel() {                         // the save was already written at the win (persist saves the next level)
+  if (isLastLevel()) { replayFromStart(); return; }   // never past the last level (no silent wrap)
+  const ex = !S.sim && artReady ? jarLayerShot() : null;
+  startLevel(S.level + 1);
+  if (!S.sim) { VIS.enter = { t: ex ? -ENTER_LEAD : 0 }; VIS.exit = ex ? { t: 0, c: ex } : null; }
+}
+function enterK(i) {
+  if (!VIS.enter) return 1;
+  const J = LY && LY.jars[i], d = 0.03 * i + (J && J.row > 0 ? 0.06 : 0);
+  return clamp01((VIS.enter.t - d) / 0.28);
+}
+function enterDrop(L, J) { return J.row === 0 ? 0.22 * H : Math.min(0.22 * H, Math.max(0.25 * J.w, J.bottom - J.G.H - stepBottom(L))); }
+function jarLayerShot() {                      // the current jars (shadows, glass, sand, corks) as one full-screen bitmap
+  try { const o = offscreen(W, H); withCtx(o.g, () => drawJars(layout())); return o.c; } catch (e) { return null; }
+}
+function drawExit() {
+  const X = VIS.exit; if (!X) return;
+  const k = clamp01(X.t / EXIT_T);
+  ctx.save(); ctx.globalAlpha = 1 - easeOut(k); ctx.drawImage(X.c, 0, -0.035 * H * easeOut(k), W, H); ctx.restore();
+}
+function overlayTap(x, y) {                    // x, y: a pointer; none: Space / Enter
+  if (S.anim || S.ovT < 0.4) return;
+  if (S.state === 'win' && isLastLevel()) {    // the finale: only the replay token starts over (a stray tap must not restart the game)
+    if (!finaleTokenUp()) return;
+    const r = finaleLayout(layout()).token, pad = 0.25 * r.w;
+    if (x === undefined || inRect({ x: r.x - pad, y: r.y - pad, w: r.w + 2 * pad, h: r.h + 2 * pad }, x, y)) replayFromStart();
+    return;
+  }
+  if (S.state === 'win') nextLevel(); else if (S.state === 'stuck') restart();
+}
+function onPointer(e) {
+  if (e.preventDefault) e.preventDefault();
+  audioInit();
+  if (S.paused || !artReady) return;
+  if (PRESS) { if (PRESS.drag && PRESS.id !== e.pointerId) return; pressEnd(0, 0, false); }   // a drag ignores a second finger
+  const x = e.clientX, y = e.clientY, L = layout();
+  if (devTap(x, y)) return;
+  const fin = finaleLive();                    // the finale hides undo + restart: they take no input there
+  if (!fin && inRect(L.restartBtn, x, y)) { VIS.press = { k: 'restart', t: 0 }; restart(); return; }
+  if (!fin && inRect(L.undoBtn, x, y)) { VIS.press = { k: 'undo', t: 0 }; if (!undo()) nudgeUndo(); return; }
+  if (S.state === 'win' && !isLastLevel() && inRect(L.nextBtn, x, y)) VIS.press = { k: 'next', t: 0 };
+  if (fin && finaleTokenUp() && inRect(finaleLayout(L).token, x, y)) VIS.press = { k: 'replay', t: 0 };
+  if (S.state !== 'play') { overlayTap(x, y); return; }
+  const i = jarAt(L, x, y);
+  if (i < 0) { S.sel = -1; return; }
+  if (S.sel === i) { pressStart(e, i, true); return; }   // the selected jar: put down on release, unless the press becomes a drag
+  tapJar(i);                                   // a tap acts on press, exactly as before
+  if (S.sel === i) pressStart(e, i, false);    // the press picked this jar up: it may become a drag
+}
+// ---------- Drag and drop: a second way to pour. Press a jar and move >= DRAG_PX: the jar is picked up (selected, as a tap)
+// and follows the finger with a slight lag and sway. Release over another jar = a tap on that jar with this one selected
+// (tapJar -> doPour: the same rule, pour, sound and undo entry). Released anywhere else, on itself or on a jar it can't pour
+// into, it glides home (an illegal target also gets the instant 'refused' nudge). The jar under the finger is outlined the
+// same way whatever it holds. Input + visuals only: the simulation, PLAYTEST and BENCH never see a drag.
+const DRAG_PX = 9;                             // CSS px; less movement than this is a tap
+const DRAG_LAG = 22, DRAG_SWAY = 0.00022, DRAG_TILT = 0.14;   // follow rate (1/s, ~45 ms lag), sway rad per px/s, max sway (8 deg)
+const DRAG_RISE = 0.3;                         // the dragged jar floats this share of its height above the grab point (out from under the thumb)
+const GLIDE_HOME = 0.2, GLIDE_POUR = 0.12;     // s: back to the shelf / into a pour that is not a drop (a drop-pour: A.drop)
+let PRESS = null;                              // { id, x0, y0, i, deferTap, drag, fx }
+function jarAt(L, x, y) { const J = L.jars.find((j) => inRect(j.hit, x, y)); return J ? J.i : -1; }
+function pressValid(P) { return artReady && S.state === 'play' && S.fx === P.fx && S.sel === P.i; }
+function pressStart(e, i, deferTap) {
+  PRESS = { id: e.pointerId, x0: e.clientX, y0: e.clientY, i, deferTap, drag: false, fx: S.fx };
+  try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+}
+function onPointerMove(e) {
+  const P = PRESS; if (!P || e.pointerId !== P.id) return;
+  if (e.preventDefault) e.preventDefault();
+  if (S.paused) return;
+  if (!pressValid(P)) { pressEnd(0, 0, false); return; }
+  const dx = e.clientX - P.x0, dy = e.clientY - P.y0, L = layout(), J = L.jars[P.i];
+  if (!P.drag) {
+    if (dx * dx + dy * dy < DRAG_PX * DRAG_PX) return;
+    P.drag = true;
+    if (S.anim && !S.anim.undo && S.anim.a === P.i) finishAnim();   // picked up again mid-pour: the pour is already done
+    VIS.drag = { i: P.i, x: 0, y: 0, tx: 0, ty: 0, vx: 0, rot: (J.cx < W / 2 ? 1 : -1) * 0.105 * clamp01(VIS.lift[P.i]), over: -1, back: null };
+  }
+  const D = VIS.drag, up = 0.30 * J.w;         // keep the whole jar on screen
+  D.tx = clampV(dx, J.w / 2 + 2 - J.cx, W - J.w / 2 - 2 - J.cx);
+  D.ty = clampV(dy - DRAG_RISE * J.G.H, J.G.H + up + 2 - J.bottom, H + up - 2 - J.bottom);
+  const o = jarAt(L, e.clientX, e.clientY); D.over = o === P.i ? -1 : o;
+}
+function onPointerUp(e) {
+  if (!PRESS || e.pointerId !== PRESS.id) return;
+  if (e.preventDefault) e.preventDefault();
+  pressEnd(e.clientX, e.clientY, e.type === 'pointerup');
+}
+function pressEnd(x, y, drop) {                // drop = false: the press just ends (cancel, pause, a second finger, a stale press)
+  const P = PRESS; PRESS = null; if (!P) return;
+  try { if (cv.hasPointerCapture && cv.hasPointerCapture(P.id)) cv.releasePointerCapture(P.id); } catch (_) {}
+  const ok = drop && !S.paused && pressValid(P);
+  if (!P.drag) { if (ok && P.deferTap) tapJar(P.i); return; }   // a tap on the selected jar puts it down, as before
+  const t = ok ? jarAt(layout(), x, y) : -1, D = VIS.drag;
+  let poured = false;
+  if (t >= 0 && t !== P.i) {
+    if (legalPour(S, P.i, t)) {                // the same path as tap source -> tap target
+      const L = layout(), from = jarPose(L, P.i);
+      poured = true; tapJar(t);
+      const A = S.anim;                        // VIS-30: the pour starts where the jar was dropped
+      if (A && !A.undo && A.a === P.i && A.b === t) { A.drop = dropPlan(L, P.i, t, from); VIS.drag = null; }
+    }
+    else nudge(t);                             // the existing instant 'refused' feedback
+  }
+  if (S.sel === P.i) S.sel = -1;
+  if (D && VIS.drag === D && D.i === P.i && !D.back) { D.back = { t: 0, T: poured ? GLIDE_POUR : GLIDE_HOME, x: D.x, y: D.y, rot: D.rot }; D.over = -1; }
+}
+function dragTick(dt) {                        // visual tick: the lagging follow + sway, then the glide home / into the pour
+  const D = VIS.drag; if (!D) return;
+  if (!D.back && !(PRESS && PRESS.drag && pressValid(PRESS))) {   // the selection went away mid-drag (keys, undo): home
+    if (PRESS && PRESS.drag) pressEnd(0, 0, false);
+    if (!D.back) D.back = { t: 0, T: GLIDE_HOME, x: D.x, y: D.y, rot: D.rot };
+  }
+  if (D.back) { if ((D.back.t += dt) >= D.back.T) VIS.drag = null; return; }
+  const a = 1 - Math.exp(-DRAG_LAG * dt), x0 = D.x;
+  D.x += (D.tx - D.x) * a; D.y += (D.ty - D.y) * a;
+  if (dt > 0) D.vx = lerp(D.vx, (D.x - x0) / dt, 1 - Math.exp(-12 * dt));
+  D.rot += (clampV(D.vx * DRAG_SWAY, -DRAG_TILT, DRAG_TILT) - D.rot) * (1 - Math.exp(-14 * dt));
+}
+function dragOff(i) {                          // -> the drag offset of jar i ({ x, y, rot, hold }) or null
+  const D = VIS.drag; if (!D || D.i !== i) return null;
+  if (!D.back) return { x: D.x, y: D.y, rot: D.rot, hold: true };
+  const r = 1 - easeOutCubic(clamp01(D.back.t / D.back.T));
+  return { x: D.back.x * r, y: D.back.y * r, rot: D.back.rot * r, hold: false };
+}
+cv.addEventListener('pointerdown', onPointer);
+cv.addEventListener('pointermove', onPointerMove);
+cv.addEventListener('pointerup', onPointerUp);
+cv.addEventListener('pointercancel', onPointerUp);
+cv.addEventListener('lostpointercapture', (e) => { if (PRESS && PRESS.id === e.pointerId) pressEnd(0, 0, false); });
+function nudgeUndo() { if (S.state === 'play') sfxNope(); }
+window.addEventListener('keydown', (e) => {
+  audioInit();
+  if (S.paused || !artReady) return;
+  if (DEV && e.code === 'BracketRight') { startLevel(S.level + 1); return; }
+  if (DEV && e.code === 'BracketLeft') { startLevel(Math.max(1, S.level - 1)); return; }
+  if (e.code === 'KeyR') { if (!finaleLive()) restart(); return; }
+  if (e.code === 'KeyU' || ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ')) { if (!undo()) nudgeUndo(); return; }
+  if (e.code === 'Escape') { S.sel = -1; return; }
+  if (S.state !== 'play') { if (e.code === 'Space' || e.code === 'Enter') overlayTap(); return; }
+  const d = /^(Digit|Numpad)(\d)$/.exec(e.code);
+  if (d) { const n = d[2] === '0' ? 10 : Number(d[2]); tapJar(n - 1); }
+});
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ---------- Pause / resume: only via the SDK (never the Page Visibility API) ----------
+if (YT) {
+  YT.system.onPause(() => { S.paused = true; pressEnd(0, 0, false); persist(); if (AU.ctx) AU.ctx.suspend(); });
+  YT.system.onResume(() => { S.paused = false; if (AU.ctx && AU.enabled) AU.ctx.resume(); });
+}
+
+// ---------- Main loop & boot ----------
+if (DEV) LEVEL_DATA.forEach((L, i) => validateLevel(L, i).forEach((m) => console.error('LEVEL_DATA: ' + m)));
+let lastT = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
+  if (!S.paused) { if (artReady) { update(dt); fxTick(dt); } render(); }   // onPause: no update, no render
+  requestAnimationFrame(frame);
+}
+// The art scripts. A failed <script src> is requested again with the same backoff as the atlas pages (0.5, 1, 2, 4 s, then
+// every 5 s); the game never starts without them. Event-driven only, so a headless run (no DOM) schedules no timers.
+const ART_RETRY_MS = (n) => (n <= 4 ? 250 * 2 ** n : 5000);
+function artScripts() {
+  return new Promise((done) => {
+    let n = 0;
+    const step = () => {
+      const src = !window.SJ_ART ? 'art/art-data.js' : !window.SJ_INSTALL_ART ? 'art/renderer.js' : null;
+      if (!src) { done(window.SJ_INSTALL_ART()); return; }
+      const el = document.createElement('script'); el.src = src + '?retry=' + (++n);
+      el.onload = step; el.onerror = () => { el.remove(); setTimeout(step, ART_RETRY_MS(n)); };
+      document.body.appendChild(el);
+    };
+    step();
+  });
+}
+// Boot. The simulation is live at once: startLevel/doPour/PLAYTEST/BENCH never wait for art (in Node no art ever loads).
+// The screen shows only the loading screen until every atlas page is loaded and decoded; then the level starts and the
+// game becomes interactive. YouTube: firstFrameReady after the first loading frame, gameReady when the painted game is live.
+startLevel(1);
+render();                                     // the loading screen
+if (YT) YT.game.firstFrameReady();
+requestAnimationFrame((t) => { lastT = t; frame(t); });
+// cert: loadData before saveData. loadSave never rejects and returns a clean { level 1..N, best 0..N, done } (see cleanSave).
+const saveP = loadSave().catch(() => cleanSave(null)).then((save) => { saveLoaded = true; S.best = safeScore(save.best); return save; });
+Promise.all([saveP, artScripts()]).then(([save]) => {
+  try {                                       // nothing in a save may keep the game off gameReady: any error starts level 1
+    const devLevel = DEV ? parseInt(URLQ.get('level'), 10) : NaN;
+    if (devLevel >= 1) startLevel(devLevel); else if (save.done) openFinale(); else startLevel(save.level);
+  } catch (e) { startLevel(1); }
+  artReady = true;
+  VIS.bootFade = { t: 0 }; VIS.enter = { t: -0.08 };   // VIS-34: crossfade + the first level's drop-in (input is live at once)
+  try { render(); } catch (e) { /* the next animation frame draws again */ }
+  if (YT) YT.game.gameReady();                // the painted jars are on screen and input is live
+});
+</script>
+</body>
+</html>
